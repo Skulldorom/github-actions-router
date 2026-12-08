@@ -144,11 +144,18 @@ def high_water(state, name, observation):
         try:
             old = json.loads(previous)
             if old['start'] == observation.start.isoformat():
+                credits = max(observation.credits, quantity(old['credits']))
+                # Restore paid exposure displaced by a regressed included-usage report.
+                shifted = (min(observation.pending_usd, credits - observation.credits)
+                           if observation.coverage.startswith('reported+')
+                           and observation.coverage != 'reported+overlay' else 0)
                 observation = replace(
                     observation,
                     minutes=max(observation.minutes, quantity(old['minutes'])),
-                    credits=max(observation.credits, quantity(old['credits'])),
+                    credits=credits,
                     paid=max(observation.paid, quantity(old['paid'])),
+                    pending_usd=observation.pending_usd - shifted,
+                    pending_paid=observation.pending_paid + shifted,
                 )
         except DATA_ERRORS:
             pass
@@ -189,11 +196,13 @@ def poll(config, state, http, apply, stopping, now=None, metrics_path=None):
             return 1
         obs = high_water(state, name, collectors.collect(name, a, now))
         if isinstance(obs, Observation):
-            covered = obs.coverage not in ('incomplete', 'reported-only')
+            covered = obs.coverage not in ('reported-only', 'reported+partial',
+                                            'reported+stale', 'incomplete')
             if not covered:
                 log('usage_coverage_incomplete', account=name, coverage=obs.coverage)
             alerts.set('coverage/' + name, 'ok' if covered else 'incomplete', epoch)
-            if not covered and a.get('require_job_coverage'):
+            if not covered and (a.get('require_job_coverage')
+                                or a.get('coverage_policy', 'fail') == 'fail'):
                 obs = 'incomplete-coverage'
         observations[name] = obs
         status = account_status(a, obs, quantity(config.get('warning_fraction', '0.8')))

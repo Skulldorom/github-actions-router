@@ -25,7 +25,7 @@ The container command must be `serve`. Do not use `once` with `restart: unless-s
 | `ROUTER_WRITE_TOKEN` | empty | in apply mode | Organization variables write token; must differ from readers. |
 | `<account token_env>` | empty | per account | Any per-account credential named in `token_env` (for example `ROUTER_BILLING_TOKEN_ACME`). |
 | `BLACKSMITH_TOKEN` | empty | for Blacksmith CLI | Organization API token, passed on stdin. Name is configurable via `token_env`. |
-| `BLACKSMITH_HOME` | `/data/blacksmith` | no | Private home for the CLI profile/config. |
+| `BLACKSMITH_HOME` | `/data/blacksmith` | no | Root for per-account private CLI homes; each account identity gets a separate `0700` directory. |
 | `INSTALL_BLACKSMITH` | `0` | no | Build arg; `1` installs the CLI into the image. Requires both installer args below. |
 | `BLACKSMITH_INSTALLER` | empty | with install | Pinned installer URL. |
 | `BLACKSMITH_INSTALLER_SHA256` | empty | with install | SHA-256 of the installer; verified during the build. |
@@ -52,7 +52,7 @@ The Compose file uses:
 
 - `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`;
 - a named volume at `/data`;
-- a read-only config directory at `/etc/router`;
+- a read-only config directory at `/etc/router` that UID 10001 can traverse and read (including each parent directory inside the mount); mounting a host directory with mode `0700` owned by a different UID will prevent startup;
 - `env_file: .env` (optional) for arbitrary per-account credentials, plus explicit known variables;
 - `restart: unless-stopped`, `init: true`, `stop_grace_period: 30s`;
 - `HEALTHCHECK` from the image;
@@ -119,7 +119,7 @@ Health is based on the last completed poll and status:
 - healthy (exit 0): `ok` or `degraded`, last completion within `max(180, 3 × interval)` seconds;
 - unhealthy (exit 1): missing/stale completion, `poll-failed`, `publish-failed`, or unreadable DB.
 
-`degraded` means no eligible provider on at least one route, but the publish path itself is working. It is healthy by design: a fail-closed route is an expected outcome. `publish-failed` means a write or preflight failed; keep it unhealthy so orchestration can react. Alert on `degraded` if you want notification, but do not restart-loop the container for it. Incomplete job/billing coverage produces a `coverage/<account>` notification and, with `require_job_coverage`, a degraded account.
+`degraded` means no eligible provider on at least one route, but the publish path itself is working. It is healthy by design: a fail-closed route is an expected outcome. `publish-failed` means a write or preflight failed; keep it unhealthy so orchestration can react. Alert on `degraded` if you want notification, but do not restart-loop the container for it. Incomplete job/billing coverage produces a `coverage/<account>` notification. With the default `coverage_policy: "fail"` (or legacy `require_job_coverage`) the account becomes ineligible and the route is degraded; with `"reserve"` the account stays eligible and `coverage_reserve_usd` is added to payable exposure. Check that the billing token can read Actions runs/jobs before using `fail`.
 
 ## First-run dry-run checklist
 
@@ -216,7 +216,8 @@ Suggested container limits for a few dozen routes: 128–256 MB memory, 0.25–0
 - Other 401/403 and 404 fail immediately; 5xx retry. PATCH/POST are never retried automatically because their outcome is ambiguous.
 - Response bodies are bounded; redirects are disabled.
 - Missing/stale data makes providers ineligible; no provider means `router-blocked` (default) or hold.
-- Incomplete GitHub job coverage is reported and, if required, fails the account closed. It never becomes zero usage.
+- Incomplete GitHub job coverage is reported and, under the default policy, fails the account closed. It never becomes zero usage. Pending jobs are persisted across restart/rollover and are not pruned by `retention_days` alone.
+- Busy repositories can report `partial` while run pages advance. Increasing the logical request budget does not remove GitHub's filtered query cap or expand token visibility. The reserve policy and `exhaustion: "hold"` are explicit availability trade-offs, not guarantees against overspend.
 - A failed publish leaves the previous selector and records failure; later routes continue only with conservative accounting for known live selectors.
 
 ## Runtime overrides

@@ -7,7 +7,9 @@
     "github-team": {
       "source": "github-org", "owner": "example-org",
       "free_usd": "18", "paid_usd": "20", "reserve_usd": "2",
-      "collect_jobs": true, "job_lookback_days": 2,
+      "collect_jobs": true, "job_lookback_days": 2, "job_request_budget": 300,
+      "billing_lag_days": 2, "coverage_policy": "reserve", "coverage_reserve_usd": "1",
+      "repo_refresh_seconds": 3600, "unknown_job_seconds": 3600,
       "sku_classes": {"actions_linux": "included", "actions_linux_arm": "included",
         "actions_linux_slim": "included", "actions_windows": "included",
         "actions_macos": "included", "linux_4_core": "paid"}

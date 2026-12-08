@@ -2,7 +2,7 @@
 
 A small, self-hosted Python service that chooses GitHub Actions runners by policy, keeps organization variables up to date, and accounts for included and paid CI capacity across accounts. It runs continuously in Docker/Coolify, stores state in SQLite, and needs no inbound port, PostgreSQL, or Redis.
 
-**Status:** production-hardening branch; publication is opt-in and dry-run is the default. Review [Known limitations](#known-limitations) before enabling `--apply`.
+**Status:** production-hardening draft. Keep autonomous accounting in dry-run until token-visible inventory, stable pagination, and billing coverage are verified for your deployment. Review [Known limitations](#known-limitations).
 
 ## Contents
 
@@ -54,7 +54,7 @@ The service never relies on GitHub Actions scheduled workflows. It polls immedia
 | Discord notifications, JSON logs, no-HTTP health command | Implemented | Recovery and coverage alerts included. |
 | Dockerfile, Compose, Coolify, AMD64 image | Implemented | Non-root, read-only root FS, health check, `env_file` passthrough. |
 | ARM64 image | Built from a multi-arch base | Hosted CI builds AMD64; ARM64 should be built with Buildx on an ARM runner or QEMU host. |
-| Blacksmith usage | Experimental, native CLI collector | `blacksmith usage --format json` invoked directly (no shell), org token on stdin, minimal child environment, timeouts, 4 MiB capped temporary-file output, optional trusted snapshot fallback. CLI JSON shape is not fully documented. |
+| Blacksmith usage | Experimental, native CLI collector | `blacksmith usage --format json` invoked directly (no shell), org token on stdin, per-account private `HOME`, minimal child environment, timeout, output drained through a bounded pipe (process killed over 4 MiB), optional trusted snapshot fallback. Estimated cost is pending exposure, not reported paid spend. CLI JSON shape is not fully documented. |
 | Ubicloud usage | Experimental | Trusted snapshot; no documented runner-billing API. Infrastructure API is not a billing ledger. |
 | Sengi usage | Experimental | Trusted snapshot; no documented billing API found. |
 | Generic third-party snapshot adapter | Implemented | Extensible adapter mapping in `router/providers.py`. |
@@ -153,9 +153,15 @@ An account is one billing allowance pool. Every provider points at exactly one a
 | `reserve_usd`, `reserve_minutes` | Safety reserve; must be positive for GitHub accounts. |
 | `max_age` | Maximum observation age in seconds (default 900). |
 | `sku_classes` | GitHub only: every Actions minute SKU must be `included` or `paid`, including zero-cost SKUs. Unknown SKUs fail the account closed. |
-| `collect_jobs` | GitHub only: derive queued/running job estimates from workflow runs (default true). |
-| `job_lookback_days` | GitHub only: bounded lookback for recent runs (default 2, max 31). |
-| `require_job_coverage` | GitHub only: fail the account closed when job coverage is unavailable instead of falling back to billing only. Requires `collect_jobs`. |
+| `collect_jobs` | GitHub only: derive queued/running/completed job estimates from the documented repository/runs/jobs APIs (default true). |
+| `job_lookback_days` | GitHub only: bounded run lookback (default 2, max 31). Runs are scanned by time, not by billing period, so a run crossing rollover is still completed. |
+| `job_request_budget` | GitHub only: total REST requests for discovery and job reads per account per cycle (default 300, 10-5000). A smaller budget yields resumable `partial` coverage, never a silent sample. |
+| `repo_refresh_seconds` | GitHub only: how long a completed repository inventory stays fresh (default 3600, 60–86400). |
+| `billing_lag_days` | GitHub only: uncertainty window relative to the newest reported day (default 2, 0–7). Timely retirement also requires billing evidence for the completed job's day, repository, and SKU. |
+| `coverage_policy` | GitHub only: `fail` (default) makes the account ineligible when coverage is partial/stale/unavailable; `reserve` keeps it eligible and adds `coverage_reserve_usd` to pending paid exposure. |
+| `coverage_reserve_usd` | Required positive amount when `coverage_policy` is `reserve`; must be absent or zero for `fail`. |
+| `unknown_job_seconds` | GitHub only: forecast seconds for a queued/running job whose labels match no configured provider (default 3600). Unknown work is never free. |
+| `require_job_coverage` | Legacy alias for fail-closed coverage. Requires `collect_jobs`; prefer `coverage_policy`. |
 | `pending_path` | Optional legacy trusted overlay for work not yet in reported usage. Requires `collect_jobs: false` so pending work is never counted twice. |
 | `path` | Snapshot file for `snapshot` accounts. |
 | `manual` | Inline snapshot for tests/manual accounts; same schema as a snapshot file. |
@@ -212,6 +218,7 @@ Snapshot/overlay schema (times are RFC 3339 with timezone):
 | `kind` | `hosted`, `persistent`, or `ephemeral`. `ephemeral` uses snapshot capacity and is not inventory-verified. |
 | `architecture`, `os` | Route must match exactly. |
 | `labels` | Exact `runs-on` labels. For persistent runners, validation requires `self-hosted`, OS, and `x64`/`arm64`. |
+| `workflows` | Optional route scope for job attribution: workflow names or `.github/workflows/*.yml` paths. Without it, a job is attributed only when repository + provider labels identify exactly one route. |
 | `workloads` | Eligible workload classes. |
 | `rate` | Price per billable minute in USD. Required for GitHub and any account with a paid ceiling. |
 | `sku` | GitHub only; must exist in the account's `sku_classes`. Free-pool eligibility comes from this classification, not a separate flag. |
@@ -281,19 +288,26 @@ Billing periods support calendar months (`day`) and anchored fixed-length period
 
 ### Delayed data, autonomous job accounting, and pending work
 
-Billing data lags. The service keeps a per-account high-water mark of reported consumption within a billing period: a later report that regresses (lag/correction) cannot lower the accounted usage. At period rollover the mark resets.
+Billing data lags and a daily row does not prove that the whole day is complete. The service keeps a per-account high-water mark of reported consumption within a billing period: a later report that regresses (lag/correction) cannot lower the accounted usage. At period rollover the mark resets. Negative usage rows are rejected rather than treated as a credit.
 
-For `github-org` and `github-enterprise` accounts, `collect_jobs` (default true) derives queued and running work directly from the GitHub Actions API:
+For `github-org` and `github-enterprise` accounts, `collect_jobs` (default true) uses documented GitHub REST endpoints:
 
-- recent workflow runs are listed with a bounded lookback (`job_lookback_days`), one page / 100 runs per organization, one jobs page per attempt, and a 150-request per-account budget; anything larger reports incomplete coverage;
-- each run attempt is checkpointed only after every job row validated; a malformed row cannot hide the attempt forever;
-- queued jobs use the provider forecast duration; in-progress jobs use elapsed time; completed jobs are counted only when they finished after the newest daily billing row, so the billing lag does not create free headroom;
-- job identity is `org/repo#run:attempt:job`, so reruns are counted separately;
-- labels, status, conclusion, start/completion, duration, and queue time are persisted;
-- a missing jobs permission or truncated pagination reports `incomplete` coverage, never zero usage;
-- `require_job_coverage: true` fails the account closed when coverage is incomplete.
+- organizations are discovered with `GET /orgs/{org}/repos` (paginated, resumable); archived repositories are skipped;
+- runs come from `GET /repos/{owner}/{repo}/actions/runs?created=>=...`, one page per repository per poll, and jobs from `GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs`;
+- every `(repo, run, attempt)` is checkpointed only after all job rows validated; a malformed row cannot hide the attempt forever, and completed attempts are skipped when unchanged;
+- each repository advances at most one runs page per poll, with saved progress inside the page when its run list is unchanged; multipage and capped searches remain `partial` because offset pagination does not establish complete coverage;
+- the request budget counts logical reads per account per cycle. The collector stops starting reads after 30 seconds; in-flight HTTP requests and retries can extend that time. Exhaustion reports `partial`;
+- queued jobs use the provider forecast or `unknown_job_seconds`; in-progress jobs use at least their elapsed time; completed jobs use measured duration;
+- a completed job stays pending unless its completion day is outside `billing_lag_days` and the report contains a positive row for that day, repository, and SKU; there is no exact per-job match;
+- financial job rows survive polls, restarts, rollover, and history cleanup. Missing billing evidence or an unresolved old run can keep exposure pending indefinitely; monitor database growth;
+- a job identity is `owner/repo#run:attempt:job`, so reruns are separate;
+- job labels, status, conclusion, start/completion, duration, queue time, repository, workflow, runner group, and org are persisted;
+- a missing jobs permission, unreadable page, or incomplete pagination degrades coverage to `partial`, `stale`, or `unavailable`; it is never zero usage;
+- `coverage_policy: "fail"` (default) makes the account ineligible; `reserve` adds the configured reserve to payable exposure.
 
-The collector is bounded and idempotent but its estimates are still estimates. GitHub does not expose a real-time per-job price feed. The reconciliation rule is **jobs estimate pending usage; the daily billing report replaces it by date.** A completed job at or before the newest reported day is never added on top of the ledger.
+GitHub does not expose a real-time per-job price feed. The service deliberately counts both reported and pending exposure inside the uncertainty window. A report for the same repository, SKU, and day is evidence of some usage, not proof that every job was billed. Inventory visibility is limited to the token, and offset pages can shift during active scans. Do not treat coverage as proof of all organization or enterprise activity.
+
+Job history also feeds duration, queue, and reliability samples. Attribution requires the route repository and, when configured, workflow; runner labels alone are never treated as sufficient because labels are shared across repositories and groups. A job matching more than one route/provider is skipped rather than counted twice. Ordinary test failures are excluded from reliability; only `startup_failure` is treated as runner fault.
 
 `pending_path` remains as an optional legacy overlay for trusted collectors that publish queued/in-flight estimates. It requires `collect_jobs: false` so the two pending models cannot double count. It is:
 
@@ -561,7 +575,7 @@ python3 -m router.service validate --config examples/service.json
 docker build -t router:local .
 ```
 
-Coverage includes policy priority, fallback, free-first selection, architecture and trust rejection, shared allowances across orgs, pending and paid accounting, billing periods and rollover, granularity/rounding, stale/malformed snapshots, unknown SKUs, API timeouts/retries/rate limits (including credential-scoped limits and non-retried writes), pagination completeness, runner-group eligibility, persistent capacity, concurrent scheduler locking, conflicting publishers, SQLite migrations and restart recovery, notification deduplication, dry-run/apply state separation, runtime overrides, GitHub job collection/checkpointing/incomplete coverage, Blacksmith CLI argument/stdin/timeout/fallback behavior, selector canonicalization, free-capacity recovery, and secret redaction. All tests mock provider APIs; no live calls, charges, or variable changes.
+Coverage includes policy priority, fallback, free-first selection, architecture and trust rejection, shared allowances across orgs, pending and paid accounting, billing periods and rollover, granularity/rounding, stale/malformed snapshots, unknown SKUs, API timeouts/retries/rate limits (including credential-scoped limits and non-retried writes), pagination completeness, runner-group eligibility, persistent capacity, concurrent scheduler locking, conflicting publishers, SQLite migrations and restart recovery, notification deduplication, dry-run/apply state separation, runtime overrides, documented GitHub repository/run/attempt/job collection with checkpointing and resumable coverage, persisted pending jobs across restart/rollover, negative billing rows, Blacksmith real-subprocess argument/stdin/timeout/output-bound/home-isolation behavior, selector canonicalization, free-capacity recovery, and secret redaction. Provider HTTP is mocked; no live provider calls, charges, or variable changes are made.
 
 CI conventions (also in [AGENTS.md](AGENTS.md)):
 
@@ -600,7 +614,7 @@ A static-label organization can also skip dynamic routing entirely and use this 
 ## Known limitations
 
 - **No hard spend stop.** Budgets are forecasts with reserves. GitHub has no API-driven spending cap used here. Use provider budgets and guards.
-- **Billing lag.** GitHub data is delayed and reports are not per-job real-time. Pending overlays are only as good as their trusted source. Repeated polls can admit forecasts against unchanged reports; reserves and provider limits are the mitigation.
+- **Billing lag.** GitHub data is delayed, daily, and revisable. Pending estimates deliberately over-count inside the uncertainty window. Pending overlays are only as good as their trusted source. Reserves and provider limits are the mitigation.
 - **No queued-job redirection.** Variable changes affect future job scheduling only. GitHub does not document moving already queued jobs.
 - **Single host.** SQLite locking protects processes on one local volume. Do not run replicas on a shared network filesystem.
 - **One writer.** Exclusive ownership of managed variables is assumed. GitHub's PATCH has no conditional write; a concurrent external writer can race between verification and update.
@@ -608,7 +622,7 @@ A static-label organization can also skip dynamic routing entirely and use this 
 - **Persistent only for self-hosted inventory.** ARC/scale-to-zero needs a trusted snapshot until an adapter exists.
 - **Vendor integrations are snapshot-based unless noted.** Blacksmith has an experimental native CLI collector; its JSON shape is not fully documented, so parsing is defensive and a trusted snapshot fallback is recommended. Ubicloud/Sengi remain trusted-snapshot only. A snapshot is only as trustworthy as its producer.
 - **Included compute is modeled in USD** for GitHub's enhanced billing platform, not legacy minute counters. Public repositories' free use can make the report show zero; do not infer a pool balance from that alone.
-- **Job estimates are not billed truth.** Queued/in-progress durations are forecasts. Completed work is counted only after the newest reported billing day; a late or corrected billing report is handled by the high-water mark.
+- **Job estimates are not billed truth.** Queued/in-progress durations are forecasts. Completed work remains pending through the configured billing-lag window and is then assumed reported; a late or corrected billing report is handled by the high-water mark. Same-day billing is never assumed complete.
 - **Metrics are optional and trusted.** There is no built-in queue exporter; the GitHub job collector supplies recent job data where its permission is available. Without either source, forecasts use `duration` and `demand_jobs`.
 - **ARM64 image is not built in the standard hosted CI job.** Build with an ARM runner or QEMU if you need a published ARM image.
 - **Blocked jobs queue.** The consumer guard is required for a fast failure.
@@ -619,14 +633,15 @@ A static-label organization can also skip dynamic routing entirely and use this 
 Validation is recorded on the draft pull request. Local evidence on this branch:
 
 - `python3 -m compileall -q runner_router.py router tests` — pass.
-- `python3 -m unittest discover -s tests -v` — 80 tests on Python 3.11 and 3.13, all mocked, pass.
+- `python3 -m unittest discover -s tests -v` — 104 tests on Python 3.11 and 3.13, pass; provider HTTP is mocked, while the Blacksmith pipe/timeout/isolation cases run real subprocesses.
 - `python3 -m router.service validate --config examples/service.json` — valid (5 routes, 3 accounts).
 - `python3 -m router.service validate --config examples/snapshot-only.json` — valid (1 route, 1 account).
 - `docker build -t router:prod-audit .` — AMD64 image built; minimal (Blacksmith installer disabled).
 - `docker compose config --quiet` — valid, including optional `env_file` passthrough.
 - Fresh-volume Compose smoke: started in dry-run, reached `healthy`, decision logged, SIGTERM exit 0, restart reached `healthy`, `health` reported `ok` with recovered state.
+- Optional AMD64 image: Blacksmith CLI 0.7.99 started as UID 10001 with a read-only root filesystem, dropped capabilities, and networking disabled. A fresh volume initialized schema 4; snapshot-only dry-run was healthy before and after SIGTERM (exit 0). Idle sample: 17.77 MiB RAM, 0.00% CPU. A separate fixture CLI exercised auth via stdin, usage parsing, and private storage under the same filesystem restrictions. With schema 5 on a fresh volume and networking disabled, the fixture service reported healthy before and after SIGTERM (exit 0); idle sample was 19.06 MiB RAM and 0.00% CPU. This does not validate live Blacksmith authentication or billing.
 - Billing-cycle simulation tests cover month rollover, shared accounts, pending/estimated usage, exhaustion, and blocked publication.
-- Two independent audits were incorporated. Findings fixed in this revision include: run checkpoint before job persistence; unknown live selector plus matching intent aborting the poll; router credentials inherited by the Blacksmith CLI; unbounded CLI stdout in memory; unpinned installer; `free_eligible` silently ignored for GitHub-hosted providers; dead pagination branch; completed jobs invisible during the billing lag; per-cycle job request budget; Blacksmith identity echo required; ambiguous job-to-provider mapping fails safe.
+- Follow-up audit findings fixed in this revision: undocumented organization runs endpoint replaced with repository discovery plus documented repo runs/attempt jobs; GitHub job labels parsed as strings; pending jobs persisted across polls, restarts, and rollover instead of being hidden by checkpoints; same-day billing treated as incomplete with a configurable lag and explicit coverage reserve; `subprocess.run(input=..., stdin=PIPE)` `ValueError` replaced by a real bounded `Popen` pipe with per-account Blacksmith homes; estimated Blacksmith cost moved from paid to pending exposure; job statistics attributed by repository/workflow, not labels, and ordinary test failures no longer count as runner failures. Earlier audit fixes remain.
 - ARM64 build/runtime was **not** validated on this x86 host (no QEMU/binfmt). Build with an ARM runner or QEMU host before publishing an ARM image.
 - Hosted CI result — see PR checks.
 
@@ -637,6 +652,9 @@ Validation is recorded on the draft pull request. Local evidence on this branch:
 - Billing usage REST API: <https://docs.github.com/en/rest/billing/usage>
 - Automating usage reporting (classic PAT caveat): <https://docs.github.com/en/billing/tutorials/automate-usage-reporting>
 - Actions variables REST API: <https://docs.github.com/en/rest/actions/variables>
+- Workflow runs REST API: <https://docs.github.com/en/rest/actions/workflow-runs>
+- Workflow jobs REST API (including run attempts): <https://docs.github.com/en/rest/actions/workflow-jobs>
+- Repositories REST API: <https://docs.github.com/en/rest/repos/repos>
 - Self-hosted runner groups REST API: <https://docs.github.com/en/rest/actions/self-hosted-runner-groups>
 - Configuration variables: <https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-variables>
 - Blacksmith pricing: <https://www.blacksmith.sh/pricing>

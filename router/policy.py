@@ -158,7 +158,7 @@ class Router:
         def rank(c):
             p = self.config['providers'][c.name]
             a = self.config['accounts'][p['account']]
-            if a['source'].startswith('github-') and free_pool(p, a):
+            if a['source'].startswith('github-') and c.exposure[1] > 0:
                 return 0  # Included GitHub capacity first.
             return 1 if c.estimated == 0 else 2
 

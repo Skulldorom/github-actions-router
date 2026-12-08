@@ -67,8 +67,8 @@ Residual risk: GitHub's PATCH endpoint has no conditional write. A determined co
 - Unknown, malformed, stale, wrong-identity, or wrong-period data makes an account ineligible.
 - Unknown Actions SKUs fail closed; SKUs must be explicitly classified `included` or `paid`.
 - Missing usage is never zero.
-- GitHub job collection is bounded and idempotent; incomplete coverage is reported and can fail closed. Completed jobs are added only after the newest reported billing day, never on top of reported rows.
-- Blacksmith CLI collection uses explicit arguments, `shell=False`, a minimal environment, a timeout, temporary-file output capped at 4 MiB, a private home, and the token on stdin. Its output is estimated, not verified.
+- GitHub job collection is bounded, resumable, and idempotent; incomplete coverage is reported and fails closed by default. Pending jobs are persisted and survive restarts, polls, and rollover. They are excluded from pending totals only outside the configured lag with same-day, repository, and SKU billing evidence; this cannot prove per-job billing. Same-day billing is never treated as complete.
+- Blacksmith CLI collection uses explicit arguments, `shell=False`, a minimal environment, a timeout, a bounded stdout pipe that kills oversize children at 4 MiB, one private `0700` home per account identity, and the token on stdin. Its estimated cost is pending exposure, never reported paid spend.
 - Shared pools are allocated once per cycle across routes and organizations.
 - The full forecast is charged to one pool; partial-credit optimism is not used.
 - Reserves are held back; GitHub accounts require a positive USD/USD reserve.
@@ -112,7 +112,7 @@ For stricter deployments, pin the base image by digest, run on a dedicated host/
 - CI pins `actions/checkout` to a commit SHA and disables persisted credentials.
 - The base image is a moving tag; pin a digest and rebuild regularly for security updates.
 - Review changes to `router/providers.py` and `router/service.py` carefully: they contain all network, subprocess, and write paths.
-- The optional Blacksmith installer is fetched during build and executes remote code as root. The build requires an explicit URL and SHA-256 and verifies the checksum first; there is no default URL. Prefer a pinned release or a copied verified binary. It is disabled by default.
+- The optional Blacksmith installer is fetched during build and executes remote code as root. The build requires an explicit URL and SHA-256 and verifies the installer checksum first; there is no default URL. This does not pin binaries fetched by the script. The vendor bootstrap defaults to the moving `latest` channel; for reproducible builds use a vetted installer that verifies a fixed binary digest or a copied verified binary. It is disabled by default.
 - Do not add an adapter that shells out to untrusted input or stores a token in a URL.
 
 ## Logging and notifications

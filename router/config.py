@@ -92,12 +92,12 @@ def validate(c):
     require(isinstance(routes, list) and 0 < len(routes) <= 100)
     identities = set()
     for a in accounts.values():
-        fields(a, "source owner identity period max_age free_minutes free_usd paid_usd reserve_minutes reserve_usd sku_classes path manual token_env organizations pending_path collect_jobs job_lookback_days require_job_coverage organization cli timeout snapshot_fallback")
+        fields(a, "source owner identity period max_age free_minutes free_usd paid_usd reserve_minutes reserve_usd sku_classes path manual token_env organizations pending_path collect_jobs job_lookback_days job_request_budget billing_lag_days coverage_policy coverage_reserve_usd repo_refresh_seconds unknown_job_seconds require_job_coverage organization cli timeout snapshot_fallback")
         source = a['source']
         require(source in ('github-org', 'github-enterprise', 'snapshot', 'manual', 'blacksmith-cli'))
         identity = a['owner'] if source.startswith('github-') else a['identity']
         require(matches(ORG if source.startswith('github-') else IDENT, identity))
-        key = (source if source.startswith('github-') else 'external', identity.lower())
+        key = ('github' if source.startswith('github-') else 'external', identity.lower())
         require(key not in identities)
         identities.add(key)
         spec = a.get('period', {})
@@ -115,6 +115,7 @@ def validate(c):
                 quantity(a[key])
         require(not ('free_minutes' in a and 'free_usd' in a))
         if source.startswith('github-'):
+            require('identity' not in a)
             require(spec.get('day', 1) == 1 and 'days' not in spec and 'free_minutes' not in a)
             require('reserve_usd' in a and quantity(a['reserve_usd']) > 0)
             require(isinstance(a['sku_classes'], dict) and a['sku_classes'])
@@ -127,6 +128,16 @@ def validate(c):
                 # pending work; never add both and double count it.
                 require(a.get('collect_jobs', True) is False)
             integer(a.get('job_lookback_days', 2), 1, 31)
+            integer(a.get('job_request_budget', 300), 10, 5000)
+            integer(a.get('repo_refresh_seconds', 3600), 60, 86400)
+            integer(a.get('unknown_job_seconds', 3600), 60, 86400)
+            integer(a.get('billing_lag_days', 2), 0, 7)
+            require(a.get('coverage_policy', 'fail') in ('fail', 'reserve'))
+            if a.get('coverage_policy') == 'reserve':
+                require(a.get('collect_jobs', True) and not a.get('require_job_coverage'))
+                require(quantity(a.get('coverage_reserve_usd', 0)) > 0)
+            elif 'coverage_reserve_usd' in a:
+                require(quantity(a['coverage_reserve_usd']) == 0)
             for flag in ('collect_jobs', 'require_job_coverage'):
                 if flag in a:
                     require(type(a[flag]) is bool)
@@ -145,6 +156,19 @@ def validate(c):
             require(isinstance(a['path'], str) and bool(a['path']))
         else:
             require(isinstance(a['manual'], dict))
+    # One billing identity may not be covered by two accounts: enterprise and
+    # organization accounts can overlap, which would double count usage.
+    covered = {}
+    for name, a in accounts.items():
+        if a['source'] == 'github-org':
+            orgs = [a['owner']]
+        elif a['source'] == 'github-enterprise':
+            orgs = a['organizations']
+        else:
+            continue
+        for org in orgs:
+            require(org.lower() not in covered)
+            covered[org.lower()] = name
     for p in providers.values():
         fields(p, 'account kind architecture os labels workloads rate quantum minimum duration multiplier free_eligible sku rounding trusted privileged allow_untrusted group group_id min_idle max_utilization max_queue')
         require(p['account'] in accounts and p['kind'] in ('hosted', 'persistent', 'ephemeral'))
@@ -178,13 +202,17 @@ def validate(c):
             integer(p['max_queue'], 0, 100000)
     keys = set()
     for r in routes:
-        fields(r, 'org variable repositories architecture os workload providers strategy audience demand_jobs cooldown hysteresis exhaustion initial_value baseline override free_recovery recovery_grace queue_penalty')
+        fields(r, 'org variable repositories architecture os workload providers strategy audience demand_jobs cooldown hysteresis exhaustion initial_value baseline override free_recovery recovery_grace queue_penalty workflows')
         require(matches(ORG, r['org']) and matches(VAR, r['variable']) and not r['variable'].startswith('GITHUB_'))
         key = (r['org'].lower(), r['variable'])
         require(key not in keys)
         keys.add(key)
         strings(r['repositories'], REPO)
         require(all(x.split('/')[0].lower() == key[0] for x in r['repositories']))
+        if 'workflows' in r:
+            require(isinstance(r['workflows'], list) and 0 < len(r['workflows']) <= 100
+                    and all(isinstance(x, str) and 0 < len(x) <= 200 for x in r['workflows'])
+                    and len({x.lower() for x in r['workflows']}) == len(r['workflows']))
         require(r['architecture'] in ('amd64', 'arm64') and r.get('os', 'linux') in ('linux', 'windows', 'macos'))
         require(matches(IDENT, r['workload']))
         strings(r['providers'], IDENT)

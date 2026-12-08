@@ -48,7 +48,7 @@ Use the current static label as the route's `initial_value`, so the first apply 
 
 ## 3. Create accounts and budgets
 
-- GitHub: `source: "github-org"`, `owner`, included compute amount for your plan (`free_usd`), paid ceiling (`paid_usd`), reserve (`reserve_usd`), and every SKU you use in `sku_classes`. Keep `collect_jobs` enabled to estimate queued/running work; add `require_job_coverage` if the billing-only fallback is unacceptable.
+- GitHub: `source: "github-org"`, `owner`, included compute amount for your plan (`free_usd`), paid ceiling (`paid_usd`), reserve (`reserve_usd`), and every SKU you use in `sku_classes`. Keep `collect_jobs` enabled to estimate queued/running work. Decide coverage policy explicitly: `coverage_policy: "fail"` (default) blocks when job reads are incomplete; `"reserve"` with `coverage_reserve_usd` keeps routing with a conservative payable reserve. Tune `billing_lag_days` to the plan's observed delay and set `workflows` on routes you want attributed precisely.
 - Blacksmith: prefer `source: "blacksmith-cli"` with `organization`, `token_env`, and an optional `snapshot_fallback`; use `source: "snapshot"` for Ubicloud/Sengi or when the CLI is unavailable.
 - `pending_path` remains optional for GitHub when an external trusted collector should overlay queued/in-flight work instead.
 
@@ -101,6 +101,10 @@ runs-on: ${{ fromJSON(vars.CI_RUNNER_STANDARD) }}
 Keep job names unchanged. Do not rename required checks during migration. Commit the workflow change and let existing jobs finish; do not cancel runs just to test routing.
 
 Release/deploy jobs stay on their static trusted labels.
+
+### SQLite upgrade
+
+Back up the database before starting the new version. Schema 5 normalizes legacy GitHub job IDs, deduplicates rows for the same attempt, and rebuilds scan inventory and checkpoints. The first dry-run after upgrade can report partial coverage while scanning. Financial job rows are not discarded by history retention; monitor database growth.
 
 ## 7. Enable apply
 

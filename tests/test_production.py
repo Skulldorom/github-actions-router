@@ -4,6 +4,8 @@ import datetime as dt
 import io
 import json
 import os
+import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -20,7 +22,7 @@ from router.providers import (Collectors, HTTP, NotFound, Observation, blacksmit
                               collect_github_jobs, estimate_jobs, from_snapshot, github_observation,
                               job_statistics)
 from router.service import Publisher, main, metrics, poll
-from router.state import State, lock
+from router.state import MIGRATIONS, State, lock
 
 NOW = dt.datetime(2026, 12, 8, 12, tzinfo=UTC)
 START, END = period({}, NOW)
@@ -283,12 +285,16 @@ class FakeGitHub:
             return None
         if path.startswith('/repos/') and path.endswith('?per_page=1'):
             return {'variables': []}
-        if path.startswith('/repos/'):
-            raise NotFound('no variable')
         if '/settings/billing/usage' in path:
             return {'usageItems': []}
+        if '/orgs/' in path and '/repos' in path:
+            return [{'full_name': 'first/repo', 'archived': False, 'private': False}]
+        if '/actions/runs/' in path and '/attempts/' in path:
+            return {'total_count': 0, 'jobs': []}
         if '/actions/runs?' in path:
             return {'total_count': 0, 'workflow_runs': []}
+        if path.startswith('/repos/'):
+            raise NotFound('no variable')
         if '/runner-groups?' in path:
             return {'runner_groups': [{'id': 7, 'name': 'CI', 'restricted_to_workflows': False,
                                        'allows_public_repositories': False}]}
@@ -431,59 +437,127 @@ class OverrideTests(Base):
 
 
 class BlacksmithTests(Base):
+    counter = 0
+
     def account(self, **overrides):
         return dict({'source': 'blacksmith-cli', 'identity': 'acme', 'organization': 'acme',
                      'free_minutes': 100, 'reserve_minutes': 5, 'token_env': 'BLACKSMITH_TOKEN',
                      'timeout': 5}, **overrides)
 
-    def test_json_collector_uses_explicit_arguments_and_stdin_token(self):
-        out = json.dumps({'organization': 'acme', 'summary': {'billingMinutes': 42,
-                                                              'estimatedCost': '0.21'}})
-        with patch('router.providers.subprocess.run', side_effect=cli(['', out])) as run, \
-                patch.dict(os.environ, {'BLACKSMITH_TOKEN': 'top-secret',
-                                        'ROUTER_WRITE_TOKEN': 'must-not-leak'}):
-            obs = blacksmith_observation(self.account(), START, END, NOW)
-        self.assertEqual(obs.minutes, 42)
-        self.assertEqual(obs.paid, Decimal('0.21'))
+    def script(self, payload='{}', code=0, auth_payload='{}', auth_code=0, padding=0,
+               record=None, sleep=0):
+        """A real executable that mimics the CLI, so Popen/pipe behaviour is tested."""
+        BlacksmithTests.counter += 1
+        path = Path(self.temp.name) / f'fake-cli-{BlacksmithTests.counter}.py'
+        source = """#!%(python)s
+import json, os, sys, time
+if %(sleep)d:
+    time.sleep(%(sleep)d)
+args = sys.argv[1:]
+if args and args[0] == "auth":
+    data = sys.stdin.read()
+    home = os.environ.get("HOME", "")
+    if home:
+        with open(os.path.join(home, "token"), "w") as handle:
+            handle.write(data)
+    sys.stdout.write(%(auth_payload)r)
+    sys.exit(%(auth_code)d)
+if %(record)r:
+    with open(%(record)r, "w") as handle:
+        json.dump({"argv": args, "env": dict(os.environ),
+                   "home": os.environ.get("HOME")}, handle)
+sys.stdout.write(%(payload)r + " " * %(padding)d)
+sys.exit(%(code)d)
+""" % {'python': sys.executable, 'sleep': sleep, 'auth_payload': auth_payload,
+       'auth_code': auth_code, 'record': str(record) if record else None,
+       'payload': payload, 'padding': padding, 'code': code}
+        path.write_text(source)
+        path.chmod(0o755)
+        return str(path)
+
+    def test_real_subprocess_uses_stdin_token_and_isolated_home(self):
+        record = Path(self.temp.name) / 'invocation.json'
+        payload = json.dumps({'organization': 'acme', 'summary': {'billingMinutes': 42,
+                                                                 'estimatedCost': '0.21'}})
+        cli = self.script(payload, record=record)
+        root = Path(self.temp.name) / 'blacksmith'
+        with patch.dict(os.environ, {'BLACKSMITH_TOKEN': 'top-secret',
+                                     'BLACKSMITH_HOME': str(root),
+                                     'ROUTER_WRITE_TOKEN': 'must-not-leak'}):
+            obs = blacksmith_observation(self.account(cli=cli), START, END, NOW)
+        self.assertEqual(obs.pending_minutes, 42)
+        # Estimated cost is exposure, never reported paid expenditure.
+        self.assertEqual(obs.paid, Decimal(0))
+        self.assertEqual(obs.pending_paid, Decimal('0.21'))
         self.assertEqual(obs.source, 'estimated')
-        usage = run.call_args_list[-1].args[0]
-        self.assertEqual(usage[0], 'blacksmith')
-        self.assertNotIn('top-secret', usage)
-        self.assertFalse(run.call_args_list[-1].kwargs['shell'])
-        self.assertEqual(run.call_args_list[0].kwargs['input'], 'top-secret')
-        child_env = run.call_args_list[-1].kwargs['env']
-        self.assertNotIn('ROUTER_WRITE_TOKEN', child_env)
-        self.assertEqual(child_env['BLACKSMITH_DISABLE_AUTO_UPDATE'], '1')
+        seen = json.loads(record.read_text())
+        self.assertEqual(seen['argv'][0], 'usage')
+        self.assertNotIn('top-secret', seen['argv'])
+        homes = [p for p in root.iterdir() if p.is_dir()]
+        self.assertEqual(len(homes), 1)
+        self.assertEqual((homes[0] / 'token').read_text(), 'top-secret')
+        self.assertEqual(Path(seen['home']).resolve(), homes[0].resolve())
+        self.assertNotIn('ROUTER_WRITE_TOKEN', seen['env'])
+        self.assertEqual(seen['env']['BLACKSMITH_DISABLE_AUTO_UPDATE'], '1')
+        self.assertEqual(seen['env']['BLACKSMITH_HOME'], seen['home'])
+
+    def test_distinct_accounts_get_distinct_blacksmith_homes(self):
+        root = Path(self.temp.name) / 'blacksmith'
+        cli = self.script('{"organization": "acme", "billingMinutes": 1, "estimatedCost": 0}')
+        with patch.dict(os.environ, {'BLACKSMITH_TOKEN': 'one', 'BLACKSMITH_HOME': str(root)}):
+            blacksmith_observation(self.account(cli=cli), START, END, NOW)
+            with patch.dict(os.environ, {'BLACKSMITH_TOKEN': 'two'}):
+                blacksmith_observation(self.account(identity='other', organization='acme',
+                                                    cli=cli), START, END, NOW)
+        homes = sorted(p for p in root.iterdir() if p.is_dir())
+        self.assertEqual(len(homes), 2)
+        self.assertEqual(sorted((p / 'token').read_text() for p in homes), ['one', 'two'])
 
     def test_identity_mismatch_and_failure_are_rejected(self):
         other = json.dumps({'organization': 'other', 'billingMinutes': 1, 'estimatedCost': 0})
-        with patch('router.providers.subprocess.run', side_effect=cli(['', other])):
-            with self.assertRaises(ValueError):
-                blacksmith_observation(self.account(), START, END, NOW)
-        with patch('router.providers.subprocess.run', side_effect=cli(['', ''], [0, 2])):
-            with self.assertRaises(ValueError):
-                blacksmith_observation(self.account(), START, END, NOW)
+        with self.assertRaises(ValueError):
+            blacksmith_observation(self.account(cli=self.script(other)), START, END, NOW)
+        with self.assertRaises(ValueError):
+            blacksmith_observation(self.account(cli=self.script('{}', code=2)), START, END, NOW)
 
     def test_missing_identity_echo_is_rejected(self):
         out = json.dumps({'billingMinutes': 1, 'estimatedCost': 0})
-        with patch('router.providers.subprocess.run', side_effect=cli(['', out])):
-            with self.assertRaises(ValueError):
-                blacksmith_observation(self.account(), START, END, NOW)
+        with self.assertRaises(ValueError):
+            blacksmith_observation(self.account(cli=self.script(out)), START, END, NOW)
 
-    def test_oversized_output_is_rejected(self):
-        # >4 MiB of JSON padded with whitespace remains valid JSON.
-        out = json.dumps({'organization': 'acme', 'billingMinutes': 1,
-                          'estimatedCost': 0}) + ' ' * (5 * 1024 * 1024)
-        with patch('router.providers.subprocess.run', side_effect=cli(['', out])):
-            with self.assertRaises(ValueError):
-                blacksmith_observation(self.account(), START, END, NOW)
+    def test_oversized_output_is_rejected_while_running(self):
+        out = json.dumps({'organization': 'acme', 'billingMinutes': 1, 'estimatedCost': 0})
+        with self.assertRaises(ValueError):
+            blacksmith_observation(self.account(cli=self.script(out, padding=5 * 1024 * 1024)),
+                                   START, END, NOW)
+
+    def test_timeout_kills_the_child(self):
+        cli = self.script('{}', sleep=5)
+        with self.assertRaises(ValueError):
+            blacksmith_observation(self.account(cli=cli, timeout=1), START, END, NOW)
+
+    def test_timeout_covers_child_that_never_reads_stdin(self):
+        cli = self.script('{}', sleep=5)
+        with patch.dict(os.environ, {'BLACKSMITH_TOKEN': 'x' * (1024 * 1024)}):
+            with self.assertRaisesRegex(ValueError, 'cli timeout'):
+                blacksmith_observation(self.account(cli=cli, timeout=1), START, END, NOW)
 
     def test_ambiguous_totals_are_rejected(self):
         out = json.dumps({'organization': 'acme', 'billingMinutes': 10,
-                          'summary': {'minutes': 20}, 'estimatedCost': 1})
-        with patch('router.providers.subprocess.run', side_effect=cli(['', out])):
-            with self.assertRaises(ValueError):
-                blacksmith_observation(self.account(), START, END, NOW)
+                          'summary': {'billing_minutes': 20}, 'estimatedCost': 1})
+        with self.assertRaises(ValueError):
+            blacksmith_observation(self.account(cli=self.script(out)), START, END, NOW)
+
+    def test_raw_billable_minutes_do_not_replace_normalized_billing_minutes(self):
+        for fields in ({'billableMinutes': 8}, {'billableMinutes': 8, 'billingMinutes': 5}):
+            with self.subTest(fields=fields):
+                out = json.dumps(dict(fields, organization='acme', estimatedCost=1))
+                account = self.account(cli=self.script(out))
+                if 'billingMinutes' not in fields:
+                    with self.assertRaises(ValueError):
+                        blacksmith_observation(account, START, END, NOW)
+                else:
+                    self.assertEqual(blacksmith_observation(account, START, END, NOW).pending_minutes, 5)
 
     def test_snapshot_fallback(self):
         fallback = Path(self.temp.name) / 'fallback.json'
@@ -496,114 +570,270 @@ class BlacksmithTests(Base):
         self.assertEqual(obs.pending_minutes, 3)
         self.assertEqual(obs.source, 'measured')
 
+class JobAPI:
+    """Documented GitHub REST shapes: repo list, repo runs, attempt jobs."""
+
+    def __init__(self):
+        self.repos = {'first': [{'full_name': 'first/repo', 'archived': False,
+                                 'private': False}]}
+        self.runs = {'first/repo': []}
+        self.jobs = {}
+        self.calls = []
+        self.fail = None
+
+    def request(self, path):
+        self.calls.append(path)
+        if self.fail and self.fail in path:
+            raise OSError('HTTP 403')
+        resource, _, query = path.partition('?')
+        page = int(dict(x.split('=') for x in query.split('&') if x.startswith('page='))
+                   .get('page', 1))
+        if resource.startswith('/orgs/') and resource.endswith('/repos'):
+            org = resource.split('/orgs/')[1].split('/')[0]
+            rows = self.repos.get(org, [])
+            return rows[(page - 1) * 100:page * 100]
+        if resource.endswith('/actions/runs'):
+            repo = resource[len('/repos/'):-len('/actions/runs')]
+            rows = self.runs.get(repo, [])
+            return {'total_count': len(rows), 'workflow_runs': rows[(page - 1) * 100:page * 100]}
+        if '/actions/runs/' in resource and resource.endswith('/jobs'):
+            bits = resource.split('/')
+            run_id = int(bits[bits.index('runs') + 1])
+            attempt = int(bits[bits.index('attempts') + 1])
+            rows = self.jobs.get((run_id, attempt), self.jobs.get(run_id, []) if attempt == 1 else [])
+            return {'total_count': len(rows), 'jobs': rows[(page - 1) * 100:page * 100]}
+        raise AssertionError(path)
+
 
 class GitHubJobsTests(Base):
-    def account(self):
-        return {'source': 'github-org', 'owner': 'first', 'free_usd': '10', 'paid_usd': '10',
-                'reserve_usd': '0.01', 'sku_classes': {'actions_linux': 'included'},
-                'job_lookback_days': 2}
+    def setUp(self):
+        super().setUp()
+        self.api = JobAPI()
+        self.api.runs['first/repo'] = [self.make_run()]
+
+    def account(self, **overrides):
+        return dict({'source': 'github-org', 'owner': 'first', 'free_usd': '10',
+                     'paid_usd': '10', 'reserve_usd': '0.01',
+                     'sku_classes': {'actions_linux': 'included'},
+                     'job_lookback_days': 2, 'billing_lag_days': 2,
+                     'job_request_budget': 1000}, **overrides)
+
+    def make_run(self, **overrides):
+        return dict({'id': 1, 'run_attempt': 1, 'status': 'in_progress',
+                     'updated_at': NOW.isoformat(), 'name': 'CI', 'path': '.github/workflows/ci.yml',
+                     'workflow_id': 7}, **overrides)
 
     def job(self, **overrides):
         return dict({'id': 11, 'name': 'test', 'status': 'in_progress', 'conclusion': None,
                      'created_at': (NOW - dt.timedelta(minutes=10)).isoformat(),
                      'started_at': (NOW - dt.timedelta(minutes=5)).isoformat(),
-                     'completed_at': None, 'labels': [{'name': 'ubuntu-latest'}]}, **overrides)
+                     'completed_at': None, 'labels': ['ubuntu-latest'],
+                     'runner_group_name': 'Default'}, **overrides)
 
-    def api(self, jobs, total=1):
-        api = Mock()
-        api.request.return_value = {'total_count': total, 'workflow_runs': [
-            {'id': 1, 'run_attempt': 1, 'status': 'in_progress', 'updated_at': NOW.isoformat(),
-             'repository': {'full_name': 'first/repo'}}]}
-        api.pages.return_value = jobs
-        return api
+    def provider(self):
+        return {'kind': 'hosted', 'labels': ['ubuntu-latest'], 'rate': '0.006',
+                'duration': 60, 'account': 'gh', 'quantum': 60, 'rounding': 'up',
+                'multiplier': 1, 'architecture': 'amd64', 'os': 'linux', 'sku': 'actions_linux'}
 
     def test_running_and_queued_jobs_are_estimated_and_persisted(self):
-        api = self.api([self.job(), self.job(id=12, status='queued', started_at=None),
-                        self.job(id=13, status='completed', completed_at=NOW.isoformat())])
-        rows, coverage = collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        self.assertEqual(coverage, 'jobs')
+        self.api.jobs[1] = [self.job(),
+                            self.job(id=12, status='queued', started_at=None),
+                            self.job(id=13, status='completed', completed_at=NOW.isoformat())]
+        rows, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertEqual(coverage, 'complete')
         self.assertEqual(len(self.state.jobs('first')), 3)
-        minutes, cost = estimate_jobs(rows, [{'kind': 'hosted', 'labels': ['ubuntu-latest'],
-                                              'rate': '0.006', 'duration': 60, 'account': 'gh',
-                                              'quantum': 60, 'rounding': 'up', 'multiplier': 1}], NOW)
+        minutes, cost = estimate_jobs(rows, [self.provider()], NOW)
         self.assertGreater(minutes, 5)
         self.assertGreater(cost, 0)
-
-        provider = {'kind': 'hosted', 'labels': ['ubuntu-latest'], 'rate': '0.006',
-                    'duration': 60, 'account': 'gh', 'quantum': 60, 'rounding': 'up',
-                    'multiplier': 1}
         obs = github_observation(self.account(), Mock(request=Mock(return_value={'usageItems': []})),
-                                 START, END, NOW, rows, [provider])
+                                 START, END, NOW, rows, [self.provider()])
         self.assertEqual(obs.coverage, 'reported+jobs')
         self.assertGreater(obs.pending_usd + obs.pending_paid, 0)
 
     def test_completed_runs_are_not_rescanned(self):
-        api = self.api([])
-        api.request.return_value['workflow_runs'][0]['status'] = 'completed'
-        collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        api.pages.reset_mock()
-        collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        api.pages.assert_not_called()
+        self.api.runs['first/repo'] = [self.make_run(status='completed')]
+        self.api.jobs[1] = [self.job(status='completed', completed_at=NOW.isoformat())]
+        collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.api.calls.clear()
+        collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertFalse([p for p in self.api.calls if '/attempts/' in p])
 
     def test_malformed_job_does_not_checkpoint_the_run(self):
-        api = self.api([self.job(status='exploded')])
-        rows, coverage = collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        self.assertEqual((rows, coverage), ([], 'incomplete'))
-        api.pages.reset_mock()
-        collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        api.pages.assert_called()
+        self.api.jobs[1] = [self.job(status='exploded')]
+        rows, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertEqual((rows, coverage), ([], 'unavailable'))
+        self.api.calls.clear()
+        collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertTrue([p for p in self.api.calls if '/attempts/' in p])
 
-    def test_request_budget_reports_incomplete(self):
-        api = self.api([self.job()])
-        with patch('router.providers.JOB_REQUEST_LIMIT', 1):
-            rows, coverage = collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        self.assertEqual((rows, coverage), ([], 'incomplete'))
-        api.pages.assert_not_called()
+    def test_request_budget_is_resumable_and_explicit(self):
+        self.api.jobs[1] = [self.job()]
+        rows, coverage = collect_github_jobs(
+            self.api, self.account(job_request_budget=1), START, END, NOW, self.state)
+        self.assertEqual((rows, coverage), ([], 'partial'))
+        self.assertFalse([p for p in self.api.calls if '/attempts/' in p])
+        rows, coverage = collect_github_jobs(
+            self.api, self.account(), START, END, NOW, self.state)
+        self.assertEqual(coverage, 'complete')
+        self.assertEqual(len(rows), 1)
 
-    def test_completed_job_after_latest_billing_day_is_pending(self):
-        completed = self.job(id=13, status='completed', completed_at=NOW.isoformat())
-        api = self.api([completed])
-        rows, _ = collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        provider = {'kind': 'hosted', 'labels': ['ubuntu-latest'], 'rate': '0.006',
-                    'duration': 60, 'account': 'gh', 'quantum': 60, 'rounding': 'up',
-                    'multiplier': 1, 'architecture': 'amd64', 'os': 'linux'}
-        empty = Mock(request=Mock(return_value={'usageItems': []}))
-        obs = github_observation(self.account(), empty, START, END, NOW, rows, [provider])
-        self.assertGreater(obs.pending_usd, 0)
+    def test_fixed_budget_resumes_inside_a_page_of_active_runs(self):
+        self.api.runs['first/repo'] = [self.make_run(id=i) for i in range(1, 21)]
+        self.api.jobs = {i: [self.job(id=i, run_id=i)] for i in range(1, 21)}
+        for _ in range(3):
+            rows, coverage = collect_github_jobs(
+                self.api, self.account(job_request_budget=10), START, END, NOW, self.state)
+        self.assertEqual(coverage, 'complete')
+        self.assertEqual({row['job_id'] for row in rows}, set(range(1, 21)))
+
+    def test_short_run_page_cannot_claim_complete_when_count_is_larger(self):
+        request = self.api.request
+        with patch.object(self.api, 'request', side_effect=lambda path: (
+            {'workflow_runs': [], 'total_count': 1600} if '/actions/runs?' in path else request(path)
+        )):
+            _, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertEqual(coverage, 'unavailable')
+
+    def test_run_pagination_is_not_silently_capped(self):
+        self.api.runs['first/repo'] = [self.make_run(id=i, status='completed',
+                                                updated_at=(NOW - dt.timedelta(days=1)).isoformat())
+                                       for i in range(1, 251)]
+        for _ in range(3):
+            rows, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW,
+                                                 self.state)
+        self.assertEqual(coverage, 'partial')
+        self.assertEqual(len([p for p in self.api.calls if '/attempts/' in p]), 250)
+        self.assertEqual(self.state.one('SELECT next_page FROM scan_state WHERE account=? AND repo=?',
+                                        ('first', 'first/repo'))[0], 1)
+
+    def test_completed_job_stays_pending_inside_billing_lag(self):
+        self.api.runs['first/repo'] = [self.make_run(status='completed', updated_at=NOW.isoformat())]
+        self.api.jobs[1] = [self.job(status='completed', completed_at=NOW.isoformat())]
+        rows, _ = collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        today = {'usageItems': [{'product': 'Actions', 'unitType': 'minutes',
+                                 'sku': 'actions_linux', 'date': NOW.date().isoformat(),
+                                 'grossAmount': '100', 'netAmount': '0'}]}
+        obs = github_observation(self.account(), Mock(request=Mock(return_value=today)),
+                                 START, END, NOW, rows, [self.provider()])
+        self.assertGreater(obs.pending_usd + obs.pending_paid, 0)
+
+    def test_negative_billing_rows_do_not_replenish_the_pool(self):
+        negative = {'usageItems': [{'product': 'Actions', 'unitType': 'minutes',
+                                    'sku': 'actions_linux', 'date': NOW.date().isoformat(),
+                                    'grossAmount': '-1', 'netAmount': '-1'}]}
+        with self.assertRaises(ValueError):
+            github_observation(self.account(), Mock(request=Mock(return_value=negative)),
+                               START, END, NOW, [], [self.provider()])
+
+    def test_reported_day_beyond_the_lag_is_not_pending_again(self):
+        old = NOW - dt.timedelta(days=7)
+        self.api.runs['first/repo'] = [self.make_run(status='completed', updated_at=old.isoformat())]
+        self.api.jobs[1] = [self.job(status='completed',
+                                      created_at=(old - dt.timedelta(minutes=10)).isoformat(),
+                                      started_at=(old - dt.timedelta(minutes=5)).isoformat(),
+                                      completed_at=old.isoformat())]
+        rows, _ = collect_github_jobs(self.api, self.account(job_lookback_days=10),
+                                      START, END, NOW, self.state)
         billed = {'usageItems': [{'product': 'Actions', 'unitType': 'minutes',
-                                  'sku': 'actions_linux', 'date': NOW.date().isoformat(),
-                                  'grossAmount': '100', 'netAmount': '0'}]}
-        same_day = Mock(request=Mock(return_value=billed))
-        obs = github_observation(self.account(), same_day, START, END, NOW, rows, [provider])
+                                  'sku': 'actions_linux',
+                                  'date': (NOW - dt.timedelta(days=3)).date().isoformat(),
+                                  'grossAmount': '100', 'netAmount': '0',
+                                   'organizationName': 'first', 'repositoryName': 'repo'}]}
+        billed['usageItems'].append(dict(billed['usageItems'][0], date=old.date().isoformat()))
+        obs = github_observation(self.account(), Mock(request=Mock(return_value=billed)),
+                                 START, END, NOW, rows, [self.provider()])
+        self.assertGreater(obs.credits, 0)
+        self.assertEqual(obs.pending_usd + obs.pending_paid, 0)
+
+    def test_unreported_jobs_survive_short_history_retention(self):
+        self.api.runs['first/repo'] = [self.make_run(status='completed')]
+        self.api.jobs[1] = [self.job(status='completed', completed_at=NOW.isoformat())]
+        collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        later = NOW + dt.timedelta(days=8)
+        self.state.clean_jobs(int(later.timestamp()), 1)
+        self.api.runs['first/repo'] = []
+        rows, _ = collect_github_jobs(self.api, self.account(), START, END, later, self.state)
+        unrelated = {'product': 'Actions', 'unitType': 'minutes', 'sku': 'actions_linux',
+                     'date': later.date().isoformat(), 'grossAmount': '1', 'netAmount': '0',
+                     'organizationName': 'first', 'repositoryName': 'other'}
+        obs = github_observation(self.account(), Mock(request=Mock(return_value={'usageItems': [unrelated]})),
+                                 START, END, later, rows, [self.provider()])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(obs.pending_usd + obs.pending_paid, Decimal('0.030'))
+
+    def test_paid_sku_does_not_spend_free_credit(self):
+        self.api.jobs[1] = [self.job()]
+        a = self.account(sku_classes={'actions_linux': 'paid'})
+        rows, _ = collect_github_jobs(self.api, a, START, END, NOW, self.state)
+        obs = github_observation(a, Mock(request=Mock(return_value={'usageItems': []})),
+                                 START, END, NOW, rows, [self.provider()])
         self.assertEqual(obs.pending_usd, 0)
-        self.assertEqual(obs.pending_paid, 0)
+        self.assertEqual(obs.pending_paid, Decimal('0.030'))
 
-    def test_disabled_job_collection_is_reported_not_incomplete(self):
-        cfg = config()
-        account = dict(self.account(), collect_jobs=False)
-        cfg['accounts'] = {'gh': account}
-        cfg['providers'] = {'g': {'account': 'gh', 'kind': 'hosted', 'architecture': 'amd64',
-                                  'os': 'linux', 'labels': ['ubuntu-latest'],
-                                  'workloads': ['standard'], 'rate': '0.006',
-                                  'sku': 'actions_linux', 'allow_untrusted': True}}
-        api = Mock(request=Mock(return_value={'usageItems': []}))
-        with patch('router.providers.GitHub', return_value=api), \
-                patch.dict(os.environ, {'ROUTER_BILLING_TOKEN': 'bill'}):
-            obs = Collectors(Mock(), config=cfg, state=self.state).collect('gh', account, NOW)
-        self.assertEqual(obs.coverage, 'reported')
+    def test_empty_labels_are_unknown_not_free(self):
+        self.api.jobs[1] = [self.job(status='completed', labels=[],
+                                     completed_at=NOW.isoformat())]
+        rows, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertEqual(coverage, 'complete')
+        minutes, cost = estimate_jobs(rows, [self.provider()], NOW, unknown_seconds=3600)
+        self.assertGreater(minutes, 0)
+        self.assertGreater(cost, 0)
 
-    def test_too_many_runs_is_incomplete_without_job_calls(self):
-        api = self.api([], total=101)
-        rows, coverage = collect_github_jobs(api, self.account(), START, END, NOW, self.state)
-        self.assertEqual((rows, coverage), ([], 'incomplete'))
-        api.pages.assert_not_called()
+    def test_reruns_keep_separate_attempts(self):
+        self.api.jobs[1] = [self.job(id=11, status='completed', completed_at=NOW.isoformat())]
+        collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        later = NOW + dt.timedelta(minutes=2)
+        self.api.runs['first/repo'] = [self.make_run(run_attempt=2, updated_at=later.isoformat())]
+        self.api.jobs[1, 2] = [self.job(id=21, run_attempt=2, status='completed', completed_at=later.isoformat())]
+        collect_github_jobs(self.api, self.account(), START, END, later, self.state)
+        executions = sorted((row[3], row[4]) for row in self.state.jobs('first'))
+        self.assertEqual(executions, [(1, 11), (2, 21)])
 
-    def test_jobs_permission_failure_reports_incomplete_not_zero(self):
-        api = Mock()
-        api.request.side_effect = OSError('HTTP 403')
-        rows, coverage = collect_github_jobs(api, self.account(), START, END, NOW, self.state)
+    def test_first_encounter_at_rerun_includes_original_attempt(self):
+        self.api.runs['first/repo'] = [self.make_run(run_attempt=2)]
+        self.api.jobs[1, 1] = [self.job(id=11, run_attempt=1, status='completed', completed_at=NOW.isoformat())]
+        self.api.jobs[1, 2] = [self.job(id=21, run_attempt=2)]
+        rows, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertEqual(coverage, 'complete')
+        self.assertEqual(sorted((row['attempt'], row['job_id']) for row in rows), [(1, 11), (2, 21)])
+
+    def test_archived_repositories_are_not_scanned(self):
+        self.api.repos['first'] = [
+            {'full_name': 'first/repo', 'archived': False, 'private': False},
+            {'full_name': 'first/old', 'archived': True, 'private': False}]
+        self.api.runs['first/old'] = [self.make_run(id=2, status='completed')]
+        collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
+        self.assertFalse([p for p in self.api.calls if '/first/old/' in p])
+
+    def test_jobs_permission_failure_reports_unavailable_not_zero(self):
+        self.api.fail = '/actions/runs'
+        rows, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW, self.state)
         self.assertEqual(rows, [])
-        self.assertEqual(coverage, 'incomplete')
+        self.assertEqual(coverage, 'unavailable')
+
+    def test_jobs_permission_failure_can_reserve_exposure(self):
+        rows = [dict({'identity': 'x', 'repo': 'first/repo', 'run_id': 1, 'attempt': 1,
+                      'job_id': 1, 'name': 'test', 'labels': '["ubuntu-latest"]',
+                      'status': 'in_progress', 'conclusion': None,
+                      'started': EPOCH - 300, 'completed': None, 'duration': None,
+                      'queue': 0}, **{})]
+        account = self.account(coverage_policy='reserve', coverage_reserve_usd='2')
+        obs = github_observation(account, Mock(request=Mock(return_value={'usageItems': []})),
+                                 START, END, NOW, rows, [self.provider()], 'unavailable')
+        self.assertEqual(obs.coverage, 'reported-only')
+        self.assertGreaterEqual(obs.pending_paid, Decimal('2'))
+
+    def test_pending_cost_uses_free_allowance_then_payable_headroom(self):
+        rows = [dict({'identity': 'x', 'repo': 'first/repo', 'run_id': 1, 'attempt': 1,
+                      'job_id': 1, 'name': 'test', 'labels': '["ubuntu-latest"]',
+                      'status': 'completed', 'conclusion': 'success',
+                      'started': EPOCH - 6100, 'completed': EPOCH - 100,
+                      'duration': 6000, 'queue': 0})]
+        account = self.account(free_usd='0.1', paid_usd='10')
+        obs = github_observation(account, Mock(request=Mock(return_value={'usageItems': []})),
+                                 START, END, NOW, rows, [self.provider()])
+        self.assertEqual(obs.pending_usd, Decimal('0.1'))
+        self.assertEqual(obs.pending_paid, Decimal('0.5'))
 
     def test_pending_overlay_and_job_collection_cannot_double_count(self):
         cfg = config()
@@ -623,25 +853,98 @@ class GitHubJobsTests(Base):
 
     def test_completed_jobs_feed_duration_queue_and_success_statistics(self):
         cfg = config()
-        cfg['accounts'] = {'gh': self.account()}
-        cfg['providers'] = {'g': {'account': 'gh', 'kind': 'hosted', 'architecture': 'amd64',
+        # The config key deliberately differs from the GitHub owner: job rows
+        # are keyed by the collector identity, statistics must find them.
+        cfg['accounts'] = {'team': self.account()}
+        cfg['providers'] = {'g': {'account': 'team', 'kind': 'hosted', 'architecture': 'amd64',
                                   'os': 'linux', 'labels': ['ubuntu-latest'],
                                   'workloads': ['standard'], 'rate': '0.006',
                                   'sku': 'actions_linux', 'allow_untrusted': True}}
         cfg['routes'][0]['providers'] = ['g']
         for index, (duration, queue, conclusion) in enumerate(
                 ((120, 10, 'success'), (150, 20, 'failure'), (180, 30, 'success'))):
-            self.state.save_job('gh', {
+            self.state.save_job('first', {
                 'identity': f'run#{index}', 'repo': 'first/repo', 'run_id': index, 'attempt': 1,
                 'job_id': index, 'name': 'test', 'labels': '["ubuntu-latest"]',
                 'status': 'completed', 'conclusion': conclusion,
                 'started': EPOCH - 3600, 'completed': EPOCH - 3600 + duration,
                 'duration': duration, 'queue': queue}, EPOCH)
-        stats, queue_times, success = job_statistics(cfg, self.state, NOW)
+        stats, queue_times, success = job_statistics(cfg, self.state, NOW, minimum=1)
         idx = key_for(cfg['routes'][0]), 'g'
         self.assertEqual(stats[idx], Decimal(150))
         self.assertEqual(queue_times[idx], Decimal(20))
-        self.assertEqual(success[idx], Decimal(2) / Decimal(3))
+        # Ordinary test failures are not runner failures.
+        self.assertEqual(success[idx], Decimal(1))
+
+    def test_job_statistics_requires_repository_and_workflow_match(self):
+        cfg = config()
+        cfg['accounts'] = {'gh': self.account()}
+        cfg['providers'] = {'g': {'account': 'gh', 'kind': 'hosted', 'architecture': 'amd64',
+                                  'os': 'linux', 'labels': ['ubuntu-latest'],
+                                  'workloads': ['standard'], 'rate': '0.006',
+                                  'sku': 'actions_linux', 'allow_untrusted': True}}
+        cfg['routes'][0].update(providers=['g'], repositories=['first/repo', 'first/docs'],
+                                 workflows=['ci.yml'])
+        rows = [('first/repo', '["ubuntu-latest"]', 'success', 120, 10, 'Default', 'CI', '.github/workflows/ci.yml'),
+                ('first/other', '["ubuntu-latest"]', 'success', 600, 60, 'Default', 'CI', '.github/workflows/ci.yml'),
+                ('first/docs', '["ubuntu-latest"]', 'success', 300, 30, 'Default', 'Docs', '.github/workflows/docs.yml'),
+                ('first/repo', '["ubuntu-latest"]', 'success', 900, 90, 'Default', 'Docs', '.github/workflows/docs.yml')]
+        for index, row in enumerate(rows):
+            self.state.db.execute('''INSERT INTO jobs(identity, account, repo, run_id, attempt,
+                job_id, name, labels, status, conclusion, started, completed, duration, queue,
+                observed, workflow_name, workflow_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (f'j{index}', 'first', row[0], index, 1, index, 'test', row[1], 'completed',
+                 row[2], EPOCH - 3600, EPOCH - 3600 + row[3], row[3], row[4], EPOCH,
+                 row[6], row[7]))
+        self.state.db.commit()
+        stats, _, success = job_statistics(cfg, self.state, NOW, minimum=1)
+        idx = key_for(cfg['routes'][0]), 'g'
+        # Only the repository + workflow pair is attributable.
+        self.assertEqual(stats[idx], Decimal(120))
+        self.assertEqual(success[idx], Decimal(1))
+
+    def test_schema_three_upgrade_does_not_duplicate_pending_execution(self):
+        path = Path(self.temp.name) / 'v3.sqlite3'
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.executescript(''.join(MIGRATIONS[:3]) + 'PRAGMA user_version=3;')
+            with db:
+                db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                           ('first/first/repo#1:1:11', 'FIRST', 'first/repo', 1, 1, 11, 'test',
+                            '["ubuntu-latest"]', 'in_progress', None, EPOCH - 300,
+                            None, None, 0, EPOCH))
+        self.api.jobs[1] = [self.job()]
+        with State(path) as state:
+            rows, coverage = collect_github_jobs(self.api, self.account(), START, END, NOW, state)
+            self.assertEqual(coverage, 'complete')
+            self.assertEqual([row['identity'] for row in rows], ['first/repo#1:1:11'])
+        with State(path) as state:
+            self.assertEqual(len(state.pending_jobs('first')), 1)
+
+    def test_pending_survives_billing_rollover_and_restart(self):
+        path = Path(self.temp.name) / 'rollover.sqlite3'
+        before = dt.datetime(2026, 12, 31, 23, 30, tzinfo=UTC)
+        api = JobAPI()
+        api.runs['first/repo'] = [self.make_run(id=9, status='completed',
+                                           updated_at=before.isoformat())]
+        api.jobs[9] = [self.job(id=90, status='completed',
+                                created_at='2026-12-31T22:50:00+00:00',
+                                started_at='2026-12-31T22:55:00+00:00',
+                                completed_at='2026-12-31T23:10:00+00:00')]
+        with State(path) as state:
+            account = self.account(job_lookback_days=1)
+            start, end = period({}, before)
+            collect_github_jobs(api, account, start, end, before, state)
+        after = dt.datetime(2027, 1, 1, 12, tzinfo=UTC)
+        with State(path) as state:
+            empty = JobAPI()
+            account = self.account(job_lookback_days=1)
+            start, end = period({}, after)
+            rows, coverage = collect_github_jobs(empty, account, start, end, after, state)
+            self.assertEqual(coverage, 'complete')
+            self.assertEqual(len(rows), 1)
+            obs = github_observation(account, Mock(request=Mock(return_value={'usageItems': []})),
+                                     start, end, after, rows, [self.provider()])
+            self.assertGreater(obs.pending_usd + obs.pending_paid, 0)
 
     def test_account_requires_coverage_can_fail_closed(self):
         cfg = config()
@@ -654,9 +957,71 @@ class GitHubJobsTests(Base):
         bad = Mock()
         bad.request.side_effect = [OSError('HTTP 403'), {'usageItems': []}]
         with patch('router.providers.GitHub', return_value=bad), \
+                patch.dict(os.environ, {'ROUTER_BILLING_TOKEN': 'fixture'}), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(poll(cfg, self.state, Mock(), False, threading.Event(), NOW), 2)
+        self.assertEqual(bad.request.call_count, 2)
+        usage = self.state.one("SELECT data FROM events WHERE kind='usage' AND key='gh'")[0]
+        self.assertEqual(json.loads(usage)['status'], 'incomplete-coverage')
 
+class ConfigAccountingTests(unittest.TestCase):
+    def github(self, **overrides):
+        return dict({'source': 'github-org', 'owner': 'first', 'free_usd': '10',
+                     'paid_usd': '10', 'reserve_usd': '0.01',
+                     'sku_classes': {'actions_linux': 'included'}}, **overrides)
+
+    def cfg(self):
+        cfg = config()
+        cfg['accounts'] = {'org': self.github()}
+        cfg['providers'] = {'gh': {'account': 'org', 'kind': 'hosted',
+                                   'architecture': 'amd64', 'os': 'linux',
+                                   'labels': ['ubuntu-latest'], 'workloads': ['standard'],
+                                   'rate': '0.006', 'sku': 'actions_linux',
+                                   'duration': 60, 'allow_untrusted': True}}
+        cfg['routes'][0]['providers'] = ['gh']
+        return cfg
+
+    def test_enterprise_and_organization_accounts_cannot_overlap(self):
+        cfg = self.cfg()
+        cfg['accounts']['ent'] = self.github(source='github-enterprise', owner='acme',
+                                             organizations=['first'])
+        with self.assertRaises(ValueError):
+            validate(cfg)
+        cfg['accounts']['ent']['organizations'] = ['second']
+        self.assertEqual(validate(cfg)['accounts']['ent']['owner'], 'acme')
+        cfg['accounts']['more'] = self.github(source='github-enterprise', owner='other',
+                                             organizations=['second'])
+        with self.assertRaises(ValueError):
+            validate(cfg)
+
+    def test_coverage_reserve_requires_explicit_positive_reserve(self):
+        cfg = self.cfg()
+        cfg['accounts']['org']['coverage_policy'] = 'reserve'
+        with self.assertRaises(ValueError):
+            validate(cfg)
+        cfg['accounts']['org']['coverage_reserve_usd'] = '1.25'
+        self.assertEqual(validate(cfg)['accounts']['org']['coverage_reserve_usd'], '1.25')
+        cfg['accounts']['org']['coverage_policy'] = 'fail'
+        with self.assertRaises(ValueError):
+            validate(cfg)
+
+    def test_new_account_bounds_are_enforced(self):
+        for key, value in (('job_lookback_days', 0), ('job_request_budget', 9),
+                           ('billing_lag_days', 8), ('repo_refresh_seconds', 59),
+                           ('unknown_job_seconds', 59)):
+            with self.subTest(key=key):
+                cfg = self.cfg()
+                cfg['accounts']['org'][key] = value
+                with self.assertRaises(ValueError):
+                    validate(cfg)
+
+    def test_route_workflows_are_bounded_and_unique(self):
+        cfg = self.cfg()
+        cfg['routes'][0]['workflows'] = ['ci.yml', 'CI.yml']
+        with self.assertRaises(ValueError):
+            validate(cfg)
+        cfg['routes'][0]['workflows'] = ['ci.yml']
+        self.assertEqual(validate(cfg)['routes'][0]['workflows'], ['ci.yml'])
 
 class StrategyTests(Base):
     def test_quota_first_prefers_github_included_then_other_free(self):
@@ -692,6 +1057,25 @@ class StrategyTests(Base):
             'fast': Observation(START, END, NOW, 'measured', 0, 0, 0, 0, 0, 0, True)}, EPOCH,
             stats={}, queue_times={(key, 'cheap'): 3600}, success={(key, 'cheap'): Decimal('0.5')})
         self.assertEqual(r.decide(cfg['routes'][0])[0].name, 'fast')
+
+    def test_shared_account_free_pool_is_allocated_across_routes(self):
+        cfg = config()
+        cfg['accounts']['gh'] = {'source': 'github-org', 'owner': 'first', 'free_usd': '0.008',
+                                 'paid_usd': '0', 'reserve_usd': '0.001',
+                                 'sku_classes': {'actions_linux': 'included'}}
+        cfg['providers']['ghfree'] = {'account': 'gh', 'kind': 'hosted',
+                                      'architecture': 'amd64', 'os': 'linux',
+                                      'labels': ['gh-runner'], 'workloads': ['standard'],
+                                      'rate': '0.006', 'sku': 'actions_linux',
+                                      'duration': 60, 'allow_untrusted': True}
+        second = dict(cfg['routes'][0], variable='RUNNER_TWO', providers=['ghfree'])
+        cfg['routes'][0]['providers'] = ['ghfree']
+        obs = {'gh': Observation(START, END, NOW, 'reported', 0, 0, 0, 0, 0, 0, True)}
+        router = Router(cfg, self.state, Mock(), obs, EPOCH)
+        self.assertEqual(router.decide(cfg['routes'][0])[0].name, 'ghfree')
+        choice, rejected, _ = router.decide(second)
+        self.assertIsNone(choice)
+        self.assertEqual(rejected['ghfree'], 'budget-exhausted')
 
     def test_savings_are_labelled_estimated(self):
         cfg = config()
@@ -749,6 +1133,33 @@ class ServiceSafetyTests(Base):
                 contextlib.redirect_stdout(io.StringIO()):
             # Must degrade, not raise IndexError out of the polling cycle.
             self.assertEqual(poll(cfg, self.state, Mock(), True, threading.Event(), NOW), 1)
+
+class CoveragePolicyTests(Base):
+    def test_reserve_policy_keeps_route_eligible_with_payable_reserve(self):
+        cfg = config()
+        cfg['accounts'] = {'gh': {'source': 'github-org', 'owner': 'first', 'free_usd': '10',
+                                  'paid_usd': '10', 'reserve_usd': '0.01',
+                                  'sku_classes': {'actions_linux': 'included'},
+                                  'coverage_policy': 'reserve',
+                                  'coverage_reserve_usd': '1'}}
+        cfg['providers'] = {'g': {'account': 'gh', 'kind': 'hosted', 'architecture': 'amd64',
+                                  'os': 'linux', 'labels': ['ubuntu-latest'],
+                                  'workloads': ['standard'], 'rate': '0.006',
+                                  'sku': 'actions_linux', 'allow_untrusted': True}}
+        cfg['routes'][0]['providers'] = ['g']
+        with patch('router.providers.collect_github_jobs', return_value=([], 'partial')), \
+                patch('router.providers.GitHub', return_value=Mock(
+                    request=Mock(return_value={'usageItems': []}))), \
+                patch.dict(os.environ, {'ROUTER_BILLING_TOKEN': 'bill'}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(poll(cfg, self.state, Mock(), False, threading.Event(), NOW), 0)
+        usage = json.loads(self.state.one(
+            "SELECT data FROM events WHERE kind='usage' AND key='gh'")[0])['observation']
+        self.assertEqual(usage['coverage'], 'reported+partial')
+        self.assertEqual(Decimal(usage['pending_paid']), Decimal('1'))
+        decision = json.loads(self.state.one(
+            "SELECT data FROM events WHERE kind='decision' ORDER BY at DESC LIMIT 1")[0])
+        self.assertEqual(decision['provider'], 'g')
 
 class HoldTests(Base):
     def test_hold_keeps_provider_identity_and_old_value(self):

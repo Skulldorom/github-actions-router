@@ -8,7 +8,7 @@ Every account is backed by a **collector** that returns one `Observation` per po
 
 | Account source | Collector | Data class |
 | --- | --- | --- |
-| `github-org` | GitHub enhanced billing usage + either autonomous job estimates or optional pending overlay | `reported`, `reported+jobs`, `reported-only`, `reported+overlay` |
+| `github-org` | GitHub enhanced billing usage + either autonomous job estimates or optional pending overlay | `reported`, `reported+jobs`, `reported+partial`, `reported+stale`, `reported-only`, `reported+overlay` |
 | `github-enterprise` | Enterprise enhanced billing usage, same job/overlay choice | same as above |
 | `snapshot` | Trusted JSON file | Snapshot `source` verbatim (`measured`, `estimated`, `manual`) |
 | `manual` | Inline JSON in the account | `manual` |
@@ -19,7 +19,7 @@ An observation contains:
 ```text
 period_start, period_end, observed_at
 source: measured | estimated | manual | reported
-coverage: reported | reported+jobs | reported+overlay | jobs | incomplete ...
+coverage: reported | reported+jobs | reported+partial | reported+stale | reported-only | reported+overlay | snapshot | blacksmith-cli
 available: bool
 minutes, credits, paid            # reported consumption
 pending_minutes, pending_usd, pending_paid  # estimated queued/in-flight
@@ -64,23 +64,37 @@ The router:
 
 ### Job accounting
 
-When `collect_jobs` is enabled (the default for GitHub accounts), the collector reads:
+When `collect_jobs` is enabled (the default for GitHub accounts), the collector uses documented endpoints:
 
-- `GET /orgs/{org}/actions/runs?created=>=YYYY-MM-DD` (or each organization for an enterprise account);
-- `GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs`.
+- `GET /orgs/{org}/repos` (paginated, resumable inventory; archived repositories skipped);
+- `GET /repos/{owner}/{repo}/actions/runs?created=>=YYYY-MM-DD` (paginated, one page per repository per poll);
+- `GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs` (paginated).
 
 Bounds and rules:
 
-- one runs page per organization per cycle and a hard limit of 100 runs; more runs report `incomplete` rather than sampling;
-- one jobs page per run attempt and a total budget of 150 job API requests per account per cycle; exceeding either reports `incomplete`;
-- a configured lookback (`job_lookback_days`, default 2);
-- `per_page=100`; an incomplete page count or over-limit result is reported as `incomplete`, not zero;
-- each `(repo, run, attempt)` is checkpointed only after every job row validated, so a malformed row cannot hide the attempt forever; completed attempts are skipped on later polls;
-- queued jobs forecast the provider `duration`; in-progress jobs use elapsed time; completed jobs are added only when they finished after the newest daily billing row, which bridges the billing lag without double counting;
-- reruns are distinct identities (`org/repo#run:attempt:job`);
-- labels, status, conclusion, start/completion, duration, and queue seconds are stored in `jobs`;
-- completed jobs feed bounded (7-day, 5,000-row) duration, queue, and success-rate samples into policy; three samples are required before they replace configured forecasts;
-- any permission/HTTP/shape error degrades coverage. With `require_job_coverage: true`, the account becomes ineligible instead of silently falling back.
+- the run lookback is `job_lookback_days` (default 2, max 31) by creation time, not by billing period, so a run crossing rollover is completed;
+- one repository run page per poll and `job_request_budget` requests per account per cycle (default 300); exhaustion reports `partial` and resumes from the persisted page on the next poll;
+- repository discovery can read multiple pages within the budget. Completed inventory stays fresh for `repo_refresh_seconds` (default 3600), but lists only repositories the credential can see;
+- `per_page=100`; incomplete pagination reports `partial`/`stale`, never zero;
+- each `(repo, run, attempt)` is checkpointed only after every job row validated, so a malformed row cannot hide the attempt forever; unchanged completed attempts are skipped;
+- job `labels` are an array of **strings** in the documented schema. Empty labels are persisted as an unknown job, never mapped to a provider and never priced at zero. Malformed labels fail that repository's coverage;
+- queued jobs forecast the provider `duration` or `unknown_job_seconds`; in-progress jobs use at least elapsed time; completed jobs use measured duration;
+- completed jobs remain pending through the billing-lag window and afterward unless the current report has positive evidence for their completion day, repository, and SKU; this is not exact reconciliation;
+- pending rows are reread from SQLite across polls, restarts, and rollover. History cleanup never discards financial exposure based on age alone; monitor disk growth;
+- reruns are distinct identities (`owner/repo#run:attempt:job`);
+- labels, status, conclusion, start/completion, duration, queue seconds, org, repository, workflow, and runner group are stored in `jobs`;
+- completed jobs feed bounded (7-day, 5,000-row) duration, queue, and reliability samples. Attribution requires the route repository and, when declared, a matching workflow; a job matching multiple routes/providers is skipped. Ordinary `failure` is excluded from reliability; only `startup_failure` is a runner fault;
+- any permission/HTTP/shape error degrades coverage. `coverage_policy: "fail"` (default) makes the account ineligible; `reserve` keeps it eligible and adds `coverage_reserve_usd` to payable exposure.
+
+#### Official documentation check
+
+Verified 2026-12-08:
+
+- workflow runs: <https://docs.github.com/en/rest/actions/workflow-runs>
+- workflow jobs and run attempts: <https://docs.github.com/en/rest/actions/workflow-jobs>
+- repositories: <https://docs.github.com/en/rest/repos/repos>
+
+The job schema lists `labels` as `array of string` and provides `runner_group_name`, `run_attempt`, `workflow_name`, and timestamps. The organization-wide runs endpoint used in the earlier revision is not part of that documented contract and was removed.
 
 `ROUTER_BILLING_TOKEN` (or the account's `token_env`) is used for both billing and job reads. If that credential lacks Actions read, coverage is incomplete; do not treat it as zero usage.
 
@@ -146,9 +160,11 @@ What this service does:
 - optionally authenticates first with `auth login --api-token - --non-interactive --organization <slug>`, passing the token on stdin (never argv);
 - passes only a minimal child environment (`PATH`, `HOME`, `LANG`, `BLACKSMITH_*`); router tokens and webhook URLs are not inherited;
 - sets `BLACKSMITH_DISABLE_AUTO_UPDATE=1`, a private `HOME`, and a timeout;
-- captures stdout to a temporary file and rejects anything over 4 MiB, so output cannot exhaust memory; stderr is discarded to avoid leaking credentials;
+- gives each account identity its own private `HOME`/`TMPDIR` under `BLACKSMITH_HOME` so stored CLI credentials cannot cross accounts;
+- drains stdout through a bounded pipe and kills the child once output exceeds 4 MiB, so neither memory nor disk grows without bound; stderr is discarded to avoid leaking credentials;
 - requires an organization echo (`organization`, `org`, `org_slug`, or `orgSlug`) and compares it exactly;
-- extracts one unambiguous total `billingMinutes`/`minutes` and `estimatedCost`/`cost` value defensively;
+- requires unambiguous `billingMinutes` and `estimatedCost` (or `estimatedCostUsd`) totals, allowing snake case but not generic `minutes` or `cost`;
+- maps billing minutes to pending minutes and estimated list-price cost to pending paid exposure, never to reported paid spend. CLI 0.7.99 `usage --help` distinguishes billing minutes (platform-rate-adjusted, vCPU-weighted compute) from raw billable minutes and wall-clock runtime. Do not configure a runtime-minute allowance as a billing-minute allowance;
 - marks the observation `estimated`, not verified;
 - falls back to `snapshot_fallback` only when configured and the CLI fails or emits invalid data.
 

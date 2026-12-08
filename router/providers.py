@@ -1,10 +1,12 @@
 """Read-only collectors. Unknown, incomplete, and stale usage are not zero."""
 import datetime as dt
 import email.utils
+import hashlib
 import json
 import os
+import selectors
+import signal
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -13,11 +15,9 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from runner_router import timestamp
-from .config import decode, load, period, quantity, require
+from .config import REPO, decode, load, matches, period, quantity, require
 
 DATA_ERRORS = (OSError, KeyError, TypeError, ValueError, ArithmeticError, RecursionError)
-JOB_RUN_LIMIT = 100  # One runs page per org per cycle; avoid unbounded job calls.
-JOB_REQUEST_LIMIT = 150  # Total job API requests per account per cycle.
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -159,124 +159,341 @@ def _time(value):
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
-def collect_github_jobs(api, a, start, end, now, state):
-    """Bounded job observation. Returns (rows, coverage); never raises API errors."""
-    since = max(start, now - dt.timedelta(days=a.get('job_lookback_days', 2)))
-    organizations = [a['owner']] if a['source'] == 'github-org' else a['organizations']
-    account_id = a.get('identity', a['owner'])
-    rows, coverage, used = [], 'jobs', 0
-    for org in organizations:
-        runs = []
-        try:
-            if used >= JOB_REQUEST_LIMIT:
-                coverage = 'incomplete'
-                break
-            extra = '&' + urllib.parse.urlencode({'created': '>=' + since.date().isoformat()})
-            data = api.request(f'/orgs/{org}/actions/runs?per_page=100&page=1{extra}')
-            used += 1
-            require(isinstance(data['workflow_runs'], list) and isinstance(data['total_count'], int))
-            if data['total_count'] > JOB_RUN_LIMIT:
-                # Too much work to enumerate safely in one cycle. Report
-                # incomplete coverage rather than silently sampling.
-                coverage = 'incomplete'
+JOB_STATUSES = ('queued', 'in_progress', 'completed', 'waiting', 'requested', 'pending')
+JOB_CONCLUSIONS = ('success', 'failure', 'neutral', 'cancelled', 'skipped', 'timed_out',
+                   'action_required', 'startup_failure', 'stale', None)
+
+def _job_labels(raw):
+    """GitHub returns string labels. Reject malformed input instead of inventing [].
+
+    An empty label list is a valid observation of an unknown job; it must not
+    fabricate a route match, and it must not suppress the rest of the repository.
+    """
+    require(isinstance(raw, list))
+    labels = []
+    for item in raw:
+        if isinstance(item, str):
+            label = item
+        elif isinstance(item, dict) and isinstance(item.get('name'), str):
+            # Tolerate an older shape but never turn an unknown value into a label.
+            label = item['name']
+        else:
+            raise ValueError('invalid job label')
+        label = label.strip()
+        require(bool(label) and len(label) <= 256)
+        if label.lower() not in {x.lower() for x in labels}:
+            labels.append(label)
+    return labels
+
+class _Budget(Exception):
+    pass
+
+def _request(api, path, budget):
+    if budget[0] <= 0 or time.monotonic() >= budget[1]:
+        raise _Budget()
+    budget[0] -= 1
+    return api.request(path)
+
+def _discover_repos(api, state, account_id, a, org, now, budget):
+    """One resumable repository pass. Returns complete/partial/stale/unavailable."""
+    row = state.repo_page(account_id, org)
+    epoch = int(now.timestamp())
+    if row is None:
+        state.set_repo_page(account_id, org, 1, 0, epoch)
+        row = (1, 0, epoch)
+    next_page, complete, started = row
+    refresh = a.get('repo_refresh_seconds', 3600)
+    if complete and now.timestamp() - started < refresh:
+        return 'complete'
+    if complete:
+        # Begin a new pass; inventory is replaced only after the pass completes.
+        next_page, complete, started = 1, 0, epoch
+        state.set_repo_page(account_id, org, next_page, complete, started)
+    try:
+        while True:
+            if budget[0] <= 0:
+                return 'stale' if now.timestamp() - started > 2 * refresh else 'partial'
+            try:
+                repos = _request(api, f'/orgs/{org}/repos?type=all&per_page=100&page={next_page}', budget)
+            except _Budget:
+                return 'stale' if now.timestamp() - started > 2 * refresh else 'partial'
+            require(isinstance(repos, list))
+            require(len(repos) <= 100)
+            for repo in repos:
+                require(isinstance(repo, dict))
+                full_name, archived = repo.get('full_name'), repo.get('archived')
+                private = repo.get('private')
+                require(matches(REPO, full_name) and type(archived) is bool and type(private) is bool)
+                owner, slug = full_name.split('/')
+                require(owner.lower() == org.lower() and slug not in ('.', '..'))
+                state.upsert_repo(account_id, org, full_name.lower(), archived, private, epoch)
+            if len(repos) < 100:
+                state.forget_repos(account_id, org, started)
+                state.set_repo_page(account_id, org, 1, 1, epoch)
+                return 'complete'
+            next_page += 1
+            state.set_repo_page(account_id, org, next_page, 0, started)
+    except (NotFound, OSError, KeyError, TypeError, ValueError):
+        return 'unavailable'
+
+def _scan_repo(api, state, account_id, repo, since, now, budget):
+    """Resume one runs page and its job pages under the account request budget."""
+    row = state.one('SELECT next_page, complete FROM scan_state WHERE account=? AND repo=?',
+                    (account_id, repo))
+    page, wrapped = row if row else (1, 0)
+    extra = '&' + urllib.parse.urlencode({'created': '>=' + since.date().isoformat()})
+    try:
+        if budget[0] <= 0:
+            return 'partial'
+        data = _request(api, f'/repos/{repo}/actions/runs?per_page=100&page={page}{extra}', budget)
+        runs, total = data['workflow_runs'], data['total_count']
+        require(type(total) is int and total >= 0 and isinstance(runs, list))
+        require(len(runs) == max(0, min(100, total - (page - 1) * 100)))
+        capped = total >= 1000
+        for listed in runs:
+            require(isinstance(listed, dict))
+            require(type(listed['id']) is int and listed['id'] > 0)
+            require(type(listed.get('run_attempt', 1)) is int and 1 <= listed.get('run_attempt', 1) <= 100)
+        require(len({r['id'] for r in runs}) == len(runs))
+        attempts = [(run, attempt) for run in runs for attempt in range(1, run.get('run_attempt', 1) + 1)]
+        signature = hashlib.sha256(json.dumps([(r['id'], i) for r, i in attempts]).encode()).hexdigest()
+        progress = state.one('SELECT position, job_page FROM page_cursor '
+                             'WHERE account=? AND repo=? AND page=? AND fingerprint=?',
+                             (account_id, repo, page, signature)) or (0, 1)
+        for index in range(progress[0], len(attempts)):
+            listed, attempt = attempts[index]
+            run_id = listed['id']
+            historical = attempt < listed.get('run_attempt', 1)
+            run = dict(listed, run_attempt=attempt)
+            scanned = state.one('SELECT scanned FROM job_runs WHERE account=? AND repo=? AND run_id=? AND attempt=?',
+                                (account_id, repo, run_id, attempt))
+            if scanned and (historical or (run.get('status') == 'completed' and run.get('updated_at')
+                                           and timestamp(run['updated_at']).timestamp() <= scanned[0])):
                 continue
-            require(len(data['workflow_runs']) == data['total_count'])
-            runs = data['workflow_runs']
-            for run in runs:
-                repo = run['repository']['full_name']
-                require(isinstance(repo, str) and '/' in repo)
-                attempt = int(run['run_attempt'])
-                scanned = state.one('SELECT scanned FROM job_runs WHERE account=? AND repo=? AND run_id=? AND attempt=?',
-                                    (account_id, repo, int(run['id']), attempt))
-                if scanned and run.get('status') == 'completed' and run.get('updated_at'):
-                    if timestamp(run['updated_at']).timestamp() <= scanned[0]:
-                        continue
-                if used >= JOB_REQUEST_LIMIT:
-                    coverage = 'incomplete'
-                    break
-                jobs = api.pages(f'/repos/{repo}/actions/runs/{int(run["id"])}/attempts/{attempt}/jobs',
-                                 'jobs', max_pages=1)
-                used += 1
-                saved = []
+            job_page = progress[1] if index == progress[0] else 1
+            while True:
+                if budget[0] <= 0 or time.monotonic() >= budget[1]:
+                    state.write('INSERT OR REPLACE INTO page_cursor VALUES (?, ?, ?, ?, ?, ?)',
+                                (account_id, repo, page, signature, index, job_page))
+                    state.set_scan_page(account_id, repo, page, int(now.timestamp()), wrapped)
+                    return 'partial'
+                payload = _request(
+                    api, f'/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs'
+                         f'?per_page=100&page={job_page}', budget)
+                jobs, count = payload['jobs'], payload['total_count']
+                require(type(count) is int and count >= (job_page - 1) * 100)
+                require(isinstance(jobs, list) and len(jobs) == min(100, count - (job_page - 1) * 100))
+                malformed = False
                 for job in jobs:
-                    labels = [x['name'] for x in job.get('labels', []) if isinstance(x, dict)]
-                    require(all(isinstance(x, str) for x in labels))
-                    started, completed = _time(job.get('started_at')), _time(job.get('completed_at'))
-                    created = _time(job.get('created_at'))
-                    duration = int((completed - started).total_seconds()) if started and completed else None
-                    queue = int((started - created).total_seconds()) if started and created else None
-                    row = {'identity': f'{org}/{repo}#{run["id"]}:{attempt}:{job["id"]}',
-                           'repo': repo, 'run_id': int(run['id']), 'attempt': attempt,
-                           'job_id': int(job['id']), 'name': job.get('name'), 'labels': json.dumps(labels),
-                           'status': job.get('status'), 'conclusion': job.get('conclusion'),
-                           'started': int(started.timestamp()) if started else None,
-                           'completed': int(completed.timestamp()) if completed else None,
-                           'duration': duration, 'queue': queue}
-                    require(row['status'] in ('queued', 'in_progress', 'completed', 'waiting', 'requested', 'pending'))
-                    saved.append(row)
-                # Checkpoint only after every job row validated. A checkpoint
-                # written before a failed row would hide the run forever.
-                for row in saved:
-                    state.save_job(account_id, row, int(now.timestamp()))
-                state.mark_run(account_id, repo, int(run['id']), attempt, int(now.timestamp()))
-                rows.extend(saved)
-        except (NotFound, OSError, KeyError, TypeError, ValueError):
-            # Jobs need a separate read permission from billing. Missing
-            # coverage is reported, never treated as zero usage.
-            coverage = 'incomplete'
+                    try:
+                        item = _job_row(repo, run, job, now)
+                    except DATA_ERRORS:
+                        malformed = True
+                        continue
+                    state.save_job(account_id, item, int(now.timestamp()))
+                if malformed:
+                    return 'unavailable'
+                if job_page * 100 >= count:
+                    break
+                job_page += 1
+            if historical or run.get('status') == 'completed':
+                state.mark_run(account_id, repo, run_id, attempt, int(now.timestamp()))
+        state.write('DELETE FROM page_cursor WHERE account=? AND repo=?', (account_id, repo))
+        epoch = int(now.timestamp())
+        if capped and page >= 10:
+            state.set_scan_page(account_id, repo, 1, epoch, 0)
+            return 'partial'
+        if page * 100 < total:
+            next_page = page + 1
+            state.set_scan_page(account_id, repo, next_page, epoch, wrapped)
+            return 'partial'
+        state.set_scan_page(account_id, repo, 1, epoch, epoch)
+        # Offset pagination is not a stable snapshot. Never certify a multipage
+        # scan complete until a stable-window reconciliation is implemented.
+        return 'complete' if page == 1 else 'partial'
+    except _Budget:
+        return 'partial'
+    except DATA_ERRORS:
+        return 'unavailable'
+
+def _job_row(repo, run, job, now):
+    require(isinstance(job, dict))
+    labels = _job_labels(job.get('labels'))
+    status = job.get('status')
+    require(status in JOB_STATUSES)
+    name = job.get('name')
+    require(isinstance(name, str) and 0 < len(name) <= 512)
+    created = _time(job.get('created_at'))
+    require(created is not None)
+    started, completed = _time(job.get('started_at')), _time(job.get('completed_at'))
+    require(completed is None or started is not None)
+    require(completed is None or completed >= started)
+    require(started is None or started >= created - dt.timedelta(seconds=60))
+    duration = int((completed - started).total_seconds()) if started and completed else None
+    queue = int((started - created).total_seconds()) if started and created else None
+    require(duration is None or duration >= 0)
+    require(queue is None or queue >= 0)
+    attempt = job.get('run_attempt')
+    expected_attempt = run.get('run_attempt', 1)
+    attempt = expected_attempt if attempt is None else attempt
+    require(type(attempt) is int and attempt == expected_attempt)
+    require(type(job['id']) is int and job['id'] > 0)
+    require(type(job.get('run_id', run['id'])) is int and job.get('run_id', run['id']) == run['id'])
+    workflow_id = run.get('workflow_id')
+    require(workflow_id is None or type(workflow_id) is int)
+    group = job.get('runner_group_name')
+    workflow_name = job.get('workflow_name') or run.get('name')
+    workflow_path = run.get('path')
+    conclusion = job.get('conclusion')
+    require(conclusion in JOB_CONCLUSIONS)
+    require(all(value is None or isinstance(value, str)
+                for value in (group, workflow_name, workflow_path)))
+    return {'identity': f'{repo}#{int(run["id"])}:{attempt}:{int(job["id"])}',
+            'repo': repo, 'run_id': int(run['id']), 'attempt': attempt,
+            'job_id': int(job['id']), 'name': name, 'labels': json.dumps(labels),
+            'status': status, 'conclusion': conclusion,
+            'started': int(started.timestamp()) if started else None,
+            'completed': int(completed.timestamp()) if completed else None,
+            'duration': duration, 'queue': queue, 'org': repo.split('/', 1)[0],
+            'workflow_id': workflow_id, 'workflow_name': workflow_name,
+            'workflow_path': workflow_path, 'runner_group': group}
+
+def collect_github_jobs(api, a, start, end, now, state):
+    """Bounded, resumable job observation. Returns (rows, coverage).
+
+    Runs are scanned by time, not by billing period, so a run that spans a
+    period rollover is still completed. Financial retention is longer than the
+    scan window, so unresolved cost survives rollover until the billing lag has
+    passed.
+    """
+    since = now - dt.timedelta(days=a.get('job_lookback_days', 2))
+    organizations = [a['owner']] if a['source'] == 'github-org' else a['organizations']
+    account_id = a['owner'].lower()
+    budget = [a.get('job_request_budget', 300), time.monotonic() + 30]
+    rows, results = [], []
+    orgs = {org.lower() for org in organizations}
+    for org in organizations:
+        results.append(_discover_repos(api, state, account_id, a, org, now, budget))
+    for repo, archived, _private, _updated, _page in state.repos(account_id):
+        if archived or repo.split('/', 1)[0] not in orgs:
+            continue
+        if budget[0] <= 0 or time.monotonic() >= budget[1]:
+            results.append('partial')
+            break
+        result = _scan_repo(api, state, account_id, repo, since, now, budget)
+        results.append(result)
+        if result == 'unavailable':
+            # Rotate failed repositories behind peers on the next poll.
+            cursor = state.one('SELECT next_page, complete FROM scan_state WHERE account=? AND repo=?',
+                               (account_id, repo)) or (1, 0)
+            state.set_scan_page(account_id, repo, cursor[0], int(now.timestamp()), cursor[1])
+    if 'unavailable' in results:
+        coverage = 'unavailable'
+    elif 'partial' in results:
+        coverage = 'partial'
+    elif 'stale' in results:
+        coverage = 'stale'
+    else:
+        coverage = 'complete'
+    for item in state.pending_jobs(account_id):
+        rows.append({'identity': item[0], 'repo': item[1], 'run_id': item[2], 'attempt': item[3],
+                     'job_id': item[4], 'name': item[5], 'labels': item[6], 'status': item[7],
+                     'conclusion': item[8], 'started': item[9], 'completed': item[10],
+                     'duration': item[11], 'queue': item[12], 'org': item[13],
+                     'workflow_id': item[14], 'workflow_name': item[15],
+                     'workflow_path': item[16], 'runner_group': item[17]})
     return rows, coverage
 
 
 def _job_provider(labels, providers):
     wanted = {x.lower() for x in labels}
     matches = [p for p in providers if {x.lower() for x in p['labels']} <= wanted]
-    hosted = [p for p in matches if p['kind'] == 'hosted'] or matches
-    if not hosted:
+    if not matches:
         return None
-    # Labels alone cannot always distinguish architecture/OS variants. Treat an
-    # ambiguous match as unknown so the caller uses the conservative max rate.
-    distinct = {(p.get('architecture'), p.get('os'), str(p['rate']), str(p.get('duration', 60)))
-                for p in hosted}
-    return hosted[0] if len(distinct) == 1 else None
+    # Labels cannot prove which rate or included pool applies to ambiguous jobs.
+    fields = ('kind', 'sku', 'architecture', 'os', 'rate', 'duration', 'multiplier',
+              'quantum', 'minimum', 'rounding')
+    distinct = {tuple(str(p.get(key)) for key in fields) for p in matches}
+    return matches[0] if len(distinct) == 1 else None
+
+
+def _job_matches(route, provider, repo, labels, group, workflow):
+    """True when a persisted job can be attributed to this route/provider.
+
+    Labels alone are not attribution: a hosted label is shared by every
+    repository and the same self-hosted group can serve several routes. The
+    route's repository and (when configured) workflow path/name must also match.
+    """
+    if repo.lower() not in {x.lower() for x in route['repositories']}:
+        return False
+    wanted = route.get('workflows')
+    if wanted:
+        names = {x.lower() for x in (workflow.get('name'), workflow.get('path'),
+                                     workflow.get('basename')) if x}
+        if not names & {x.lower() for x in wanted}:
+            return False
+    if provider['kind'] == 'persistent' and provider.get('group'):
+        if not group or group.lower() != provider['group'].lower():
+            return False
+    return {x.lower() for x in provider['labels']} <= labels
 
 
 def job_statistics(config, state, now, days=7, minimum=3):
-    """Aggregate completed job duration, queue, and success by route/provider.
+    """Aggregate completed job duration, queue, and reliability by route/provider.
 
-    Billing remains the cost source of truth; these samples only replace the
-    configured duration forecast and inform the performance strategy.
+    Attribution requires the repository (and workflow when the route declares
+    one), not just runner labels: labels are shared across repositories and a
+    self-hosted group can serve several routes. A job that matches more than one
+    route/provider is skipped rather than counted twice. Ordinary test failures
+    are not runner failures and are excluded from reliability; only a startup
+    failure is evidence of a runner problem.
     """
     since = int(now.timestamp()) - days * 86400
     samples = {}
-    for account in config['accounts']:
+    for account, spec in config['accounts'].items():
+        # Job rows use the provider identity that the collector used. For
+        # GitHub that is the owner/enterprise slug, not the config key.
+        if not spec['source'].startswith('github-'):
+            continue
+        owner = spec['owner'].lower()
         rows = state.db.execute(
-            '''SELECT labels, conclusion, duration, queue FROM jobs
-               WHERE account=? AND status='completed' AND COALESCE(started, observed)>=?
-               ORDER BY COALESCE(started, observed) DESC LIMIT 5000''',
-            (account, since)).fetchall()
-        for labels, conclusion, duration, queue in rows:
+            '''SELECT repo, labels, conclusion, duration, queue, runner_group,
+                      workflow_name, workflow_path FROM jobs
+               WHERE account=? AND status='completed' AND COALESCE(completed, observed)>=?
+               ORDER BY COALESCE(completed, observed) DESC, identity LIMIT 5000''',
+            (owner, since)).fetchall()
+        for repo, raw_labels, conclusion, duration, queue, group, wf_name, wf_path in rows:
             try:
-                wanted = {str(x).lower() for x in json.loads(labels)}
+                labels = {x.lower() for x in _job_labels(json.loads(raw_labels))}
+                require(isinstance(repo, str) and all(
+                    value is None or isinstance(value, str) for value in (group, wf_name, wf_path)))
             except (TypeError, ValueError):
                 continue
+            workflow = {'name': wf_name, 'path': wf_path,
+                        'basename': os.path.basename(wf_path) if wf_path else None}
+            matches = []
             for route in config['routes']:
                 key = f'{route["org"].lower()}/{route["variable"]}'
                 for name in route['providers']:
                     p = config['providers'][name]
-                    if p['account'] != account or not {x.lower() for x in p['labels']} <= wanted:
+                    if p['account'] != account:
                         continue
-                    # duration total/count, queue total/count, successes, completed
-                    bucket = samples.setdefault((key, name), [0, 0, 0, 0, 0, 0])
-                    if duration is not None and duration > 0:
-                        bucket[0] += int(duration)
-                        bucket[1] += 1
-                    if queue is not None and queue >= 0:
-                        bucket[2] += int(queue)
-                        bucket[3] += 1
-                    if conclusion in ('success', 'failure', 'cancelled', 'timed_out'):
-                        bucket[5] += 1
-                        if conclusion == 'success':
-                            bucket[4] += 1
+                    if _job_matches(route, p, repo, labels, group, workflow):
+                        matches.append((key, name))
+            if len(set(matches)) != 1:
+                continue  # Unknown or ambiguous attribution is not a sample.
+            idx = matches[0]
+            bucket = samples.setdefault(idx, [0, 0, 0, 0, 0, 0])
+            if duration is not None and duration > 0:
+                bucket[0] += int(duration)
+                bucket[1] += 1
+            if queue is not None and queue >= 0:
+                bucket[2] += int(queue)
+                bucket[3] += 1
+            if conclusion in ('success', 'startup_failure'):
+                bucket[5] += 1
+                if conclusion == 'success':
+                    bucket[4] += 1
     durations, queues, success = {}, {}, {}
     for idx, (total, count, queue_total, queue_count, wins, completed) in samples.items():
         if count >= minimum:
@@ -287,57 +504,66 @@ def job_statistics(config, state, now, days=7, minimum=3):
             success[idx] = Decimal(wins) / completed
     return durations, queues, success
 
+def estimate_jobs(rows, providers, now, billed_through=None, lag_days=2, unknown_seconds=3600,
+                  account=None, reported_days=None):
+    """Conservative pending forecast from persisted job observations.
 
-def estimate_jobs(rows, providers, now, billed_through=None):
-    """Conservative forecast for work not yet reflected in daily billing.
-
-    Queued and in-progress jobs are always counted. Completed jobs are counted
-    only when they finished after the newest daily billing row, so their cost
-    is not double counted once the report lands.
+    Queued jobs reserve a full forecast. Running jobs reserve at least their
+    elapsed time and at least one forecast. Completed jobs remain pending until
+    their completion day is older than the billing lag, because a daily billing
+    row does not prove that the whole day was reported.
     """
-    from .policy import billed
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    seconds = Decimal(0)
-    cost = Decimal(0)
-    rates = [quantity(p['rate']) for p in providers if p['kind'] == 'hosted']
+    from .policy import billed, free_pool
+
+    def price(provider, elapsed):
+        return (billed(provider, elapsed) * quantity(provider['rate'])
+                * quantity(provider.get('multiplier', 1)))
+
+    seconds = included = payable = Decimal(0)
+    hosted = [p for p in providers if p['kind'] == 'hosted']
     for row in rows:
-        if row['status'] in ('queued', 'waiting', 'requested', 'pending'):
-            p = _job_provider(json.loads(row['labels']), providers)
-            forecast = quantity(p.get('duration', 60)) if p else Decimal(60)
-            seconds += forecast
-            if p:
-                cost += billed(p, forecast) * quantity(p['rate']) * quantity(p.get('multiplier', 1))
-            elif rates:
-                cost += forecast / 60 * max(rates)
-        elif row['status'] == 'in_progress' and row['started']:
-            started = dt.datetime.fromtimestamp(row['started'], dt.timezone.utc)
-            if started >= today and started <= now:
-                elapsed = max(Decimal(0), Decimal(str((now - started).total_seconds())))
-                seconds += elapsed
-                p = _job_provider(json.loads(row['labels']), providers)
-                if p:
-                    cost += billed(p, elapsed) * quantity(p['rate']) * quantity(p.get('multiplier', 1))
-                elif rates:
-                    cost += elapsed / 60 * max(rates)
-        elif row['status'] == 'completed' and row.get('completed'):
-            completed = dt.datetime.fromtimestamp(row['completed'], dt.timezone.utc)
-            if completed <= now and (billed_through is None
-                                     or completed.date() > billed_through):
-                elapsed = Decimal(str(max(0, row.get('duration') or 0)))
-                p = _job_provider(json.loads(row['labels']), providers)
-                seconds += elapsed
-                if p:
-                    cost += billed(p, elapsed) * quantity(p['rate']) * quantity(p.get('multiplier', 1))
-                elif rates:
-                    cost += elapsed / 60 * max(rates)
-    return seconds / 60, cost
+        status = row['status']
+        p = _job_provider(json.loads(row['labels']), providers)
+        forecast = quantity(p.get('duration', 60)) if p else quantity(unknown_seconds)
+        if status in ('queued', 'waiting', 'requested', 'pending'):
+            elapsed = forecast
+        elif status == 'in_progress':
+            elapsed = forecast
+            if row['started'] is not None:
+                started = dt.datetime.fromtimestamp(row['started'], dt.timezone.utc)
+                elapsed = max(forecast, Decimal(str((now - started).total_seconds())))
+        elif status == 'completed':
+            if row['completed'] and billed_through is not None:
+                completed = dt.datetime.fromtimestamp(row['completed'], dt.timezone.utc)
+                repo = row['repo'].lower()
+                sku = p.get('sku') if p else None
+                if (completed.date() < billed_through - dt.timedelta(days=lag_days)
+                        and reported_days is not None and (completed.date(), repo, sku) in reported_days):
+                    continue  # Same day/repo/SKU evidence, not exact job reconciliation.
+            elapsed = Decimal(str(max(0, row.get('duration') or 0))) or forecast
+        else:
+            continue
+        seconds += elapsed
+        if p is not None:
+            cost = price(p, elapsed)
+            if account is not None and 'sku' in p and free_pool(p, account):
+                included += cost
+            else:
+                payable += cost
+        else:
+            require(bool(hosted) and any(quantity(p['rate']) > 0 for p in hosted))
+            payable += max(price(p, elapsed) for p in hosted)
+    if account is None:
+        return seconds / 60, included + payable
+    return seconds / 60, included, payable
 
 
-def github_observation(a, api, start, end, now, jobs=None, providers=None):
+def github_observation(a, api, start, end, now, jobs=None, providers=None, job_coverage='complete'):
     prefix = 'organizations' if a['source'] == 'github-org' else 'enterprises'
     data = api.request(f'/{prefix}/{a["owner"]}/settings/billing/usage?year={start.year}&month={start.month}')
     credits = paid = Decimal(0)
     billed_days = []
+    reported_days = set()
     require(isinstance(data['usageItems'], list))
     for row in data['usageItems']:
         require(isinstance(row['product'], str) and isinstance(row['unitType'], str))
@@ -351,7 +577,14 @@ def github_observation(a, api, start, end, now, jobs=None, providers=None):
         require(start.date() <= day <= now.date())
         billed_days.append(day)
         gross, net = quantity(row['grossAmount']), quantity(row['netAmount'])
-        require(net <= gross)
+        # A negative usage row must not replenish the pool or reduce reported
+        # spend silently. Reject the account instead of under-counting.
+        require(gross >= 0 and net >= 0 and net <= gross)
+        org, repo = row.get('organizationName'), row.get('repositoryName')
+        if gross > 0 and isinstance(org, str) and isinstance(repo, str) and org and repo:
+            full = repo if '/' in repo else f'{org}/{repo}'
+            if full.split('/', 1)[0].lower() == org.lower():
+                reported_days.add((day, full.lower(), row['sku']))
         if cls == 'included':
             credits += gross  # Conservative: unrelated discounts do not replenish the pool.
         paid += net
@@ -366,18 +599,26 @@ def github_observation(a, api, start, end, now, jobs=None, providers=None):
         pending_minutes += overlay.pending_minutes
         coverage = 'reported+overlay'
     if jobs is not None:
-        # Daily billing lags. Count completed jobs that finished after the
-        # newest reported day, which billing has not counted yet.
+        # Daily billing lags and a row for a day does not prove that the whole
+        # day was reported. Treat the newest reported day and the configured
+        # uncertainty window as pending to stay conservative.
         through = max(billed_days) if billed_days else start.date() - dt.timedelta(days=1)
-        minutes, cost = estimate_jobs(jobs, providers or [], now, billed_through=through)
+        minutes, cost, payable = estimate_jobs(
+            jobs, providers or [], now, billed_through=through,
+            lag_days=a.get('billing_lag_days', 2),
+            unknown_seconds=a.get('unknown_job_seconds', 3600), account=a, reported_days=reported_days)
         pending_minutes += minutes
         # Reserve against included compute first; anything beyond the remaining
         # included pool is treated as payable. This never assumes a job is free.
         free_left = max(Decimal(0), quantity(a.get('free_usd', 0)) - credits - pending_usd)
         included = min(cost, free_left)
         pending_usd += included
-        pending_paid += cost - included
-        coverage = 'reported+jobs'
+        pending_paid += payable + cost - included
+        coverage = {'complete': 'reported+jobs', 'partial': 'reported+partial',
+                    'stale': 'reported+stale', 'unavailable': 'reported-only'}[job_coverage]
+        if job_coverage != 'complete' and a.get('coverage_policy') == 'reserve':
+            # Configured reserve for work that could not be observed.
+            pending_paid += quantity(a.get('coverage_reserve_usd', 0))
     return Observation(start, end, now, 'reported', Decimal(0), credits, paid,
                        pending_minutes, pending_usd, pending_paid, True, coverage)
 
@@ -394,23 +635,18 @@ def _number(value):
     return quantity(value)
 
 
-def _field(obj, names, depth=0):
-    """Find exactly one distinct total in CLI JSON without guessing private schema."""
-    if depth > 2 or not isinstance(obj, dict):
-        raise ValueError('unsupported CLI output')
-    found = set()
-    for key, value in obj.items():
-        if (_normal(key) in names and isinstance(value, (str, int, float))
-                and not isinstance(value, bool)):
-            found.add(_number(value))
-    for key in ('summary', 'totals', 'total', 'usage'):
-        if isinstance(obj.get(key), dict):
-            try:
-                found.add(_field(obj[key], names, depth + 1))
-            except ValueError:
-                pass
-    if len(found) != 1:
-        raise ValueError('ambiguous or missing CLI total')
+def _field(obj, names):
+    """Find exactly one distinct total in supported CLI envelopes."""
+    def values(node, depth):
+        require(depth <= 2)
+        for key, value in node.items():
+            if _normal(key) in names:
+                yield _number(value)
+            if key in ('summary', 'totals', 'total', 'usage') and isinstance(value, dict):
+                yield from values(value, depth + 1)
+
+    found = set(values(obj, 0))
+    require(len(found) == 1)
     return found.pop()
 
 
@@ -418,41 +654,69 @@ CLI_OUTPUT_LIMIT = 4 * 1024 * 1024
 
 
 def _cli(argv, timeout, env, token=None):
-    """Run a CLI with a private environment and output captured off-heap.
+    """Run a CLI with a bounded pipe, a minimal environment, and no shell.
 
-    stdout goes to a temporary file so a runaway process cannot exhaust memory;
-    oversized output is rejected after the write. stderr is discarded so a
-    failing CLI cannot leak a token into logs.
+    stdout is drained in bounded chunks and the process is killed as soon as it
+    exceeds the limit, so neither memory nor disk can grow without bound.
+    stderr is discarded so a failing CLI cannot leak credentials into logs.
     """
-    with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as out:
-        result = subprocess.run(
-            argv, input=token, stdin=subprocess.PIPE if token else subprocess.DEVNULL,
-            stdout=out, stderr=subprocess.DEVNULL, timeout=timeout, env=env,
-            check=False, shell=False, text=True)
-        require(result.returncode == 0)
-        require(os.fstat(out.fileno()).st_size <= CLI_OUTPUT_LIMIT)
-        out.seek(0)
-        return out.read()
+    deadline = time.monotonic() + timeout
+    pending = memoryview(token.encode('utf-8') if token else b'')
+    output = bytearray()
+    with subprocess.Popen(argv, stdin=subprocess.PIPE if token else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env, shell=False, start_new_session=True, bufsize=0) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                if proc.stdin is not None:
+                    os.set_blocking(proc.stdin.fileno(), False)
+                    selector.register(proc.stdin, selectors.EVENT_WRITE)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError('cli timeout')
+                    for key, event in selector.select(remaining):
+                        if event == selectors.EVENT_WRITE:
+                            pending = pending[os.write(key.fd, pending[:4096]):]
+                            if not pending:
+                                selector.unregister(key.fileobj)
+                                key.fileobj.close()
+                        else:
+                            chunk = os.read(key.fd, min(65536, CLI_OUTPUT_LIMIT - len(output) + 1))
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                            else:
+                                require(len(output) + len(chunk) <= CLI_OUTPUT_LIMIT)
+                                output.extend(chunk)
+            require(proc.wait(timeout=max(0, deadline - time.monotonic())) == 0)
+        except subprocess.TimeoutExpired:
+            raise ValueError('cli timeout') from None
+        finally:
+            if proc.returncode is None:
+                # Descendants can keep stdout open even if the CLI has exited.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    return output.decode('utf-8')
 
 
 def blacksmith_observation(a, start, end, now):
     cli = a.get('cli', 'blacksmith')
-    home = os.environ.get('BLACKSMITH_HOME', '/data/blacksmith')
-    # Third-party CLIs get a minimal environment. Router tokens and webhook URLs
-    # must never be inherited by a child process.
+    root = os.environ.get('BLACKSMITH_HOME', '/data/blacksmith')
+    digest = hashlib.sha256(a['identity'].encode()).hexdigest()[:16]
+    home = os.path.join(root, digest)
+    # Third-party CLIs get an explicit minimal environment. Router tokens and
+    # webhook URLs must never be inherited by a child process.
     env = {'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
-           'HOME': home, 'LANG': os.environ.get('LANG', 'C.UTF-8'),
-           'BLACKSMITH_DISABLE_AUTO_UPDATE': '1',
-           'BLACKSMITH_ORG': a['organization']}
-    for key, value in os.environ.items():
-        if key.startswith('BLACKSMITH_'):
-            env.setdefault(key, value)
+           'HOME': home, 'TMPDIR': home, 'LANG': os.environ.get('LANG', 'C.UTF-8'),
+           'BLACKSMITH_DISABLE_AUTO_UPDATE': '1', 'BLACKSMITH_ORG': a['organization'],
+           'BLACKSMITH_HOME': home}
     timeout = a.get('timeout', 60)
     token = os.getenv(a.get('token_env', 'BLACKSMITH_TOKEN'))
-    try:
-        os.makedirs(home, mode=0o700, exist_ok=True)
-    except OSError:
-        pass
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    os.chmod(home, 0o700)
     if token:
         _cli([cli, 'auth', 'login', '--api-token', '-', '--non-interactive',
               '--organization', a['organization']], timeout, env, token)
@@ -464,10 +728,12 @@ def blacksmith_observation(a, start, end, now):
                 if key in data]
     require(bool(identity))
     require(all(str(value).lower() == a['organization'].lower() for value in identity))
-    minutes = _field(data, {_normal(x) for x in ('billingMinutes', 'billableMinutes', 'minutes', 'totalMinutes')})
-    paid = _field(data, {_normal(x) for x in ('estimatedCost', 'estimatedCostUsd', 'cost', 'totalCost')})
-    return Observation(start, end, now, 'estimated', minutes, Decimal(0), paid,
-                       Decimal(0), Decimal(0), Decimal(0), True, 'blacksmith-cli')
+    minutes = _field(data, {'billingminutes'})
+    estimated = _field(data, {'estimatedcost', 'estimatedcostusd'})
+    # The CLI documents an *estimated* cost and billing minutes, not net paid
+    # expenditure. Keep both as pending exposure; never claim them as reported.
+    return Observation(start, end, now, 'estimated', Decimal(0), Decimal(0), Decimal(0),
+                       minutes, Decimal(0), estimated, True, 'blacksmith-cli')
 
 
 class Collectors:
@@ -488,19 +754,14 @@ class Collectors:
     def github(self, a, start, end, now):
         api = GitHub(self.http, os.environ[a.get('token_env', 'ROUTER_BILLING_TOKEN')])
         enabled = self.state is not None and a.get('collect_jobs', True)
-        rows, coverage = None, 'reported'
+        rows, coverage = None, 'complete'
         if enabled:
             rows, coverage = collect_github_jobs(api, a, start, end, now, self.state)
-            if coverage == 'incomplete':
-                rows = None
         providers = []
         if self.config:
             account_name = next((n for n, x in self.config['accounts'].items() if x == a), None)
             providers = [p for p in self.config['providers'].values() if p['account'] == account_name]
-        obs = github_observation(a, api, start, end, now, rows, providers)
-        if enabled and rows is None:
-            coverage = 'reported-only'
-        return replace(obs, coverage=coverage)
+        return github_observation(a, api, start, end, now, rows, providers, coverage)
 
     def blacksmith(self, a, start, end, now):
         try:
