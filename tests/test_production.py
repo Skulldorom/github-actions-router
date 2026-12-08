@@ -439,6 +439,12 @@ class OverrideTests(Base):
 class BlacksmithTests(Base):
     counter = 0
 
+    def setUp(self):
+        super().setUp()
+        environment = patch.dict(os.environ, {'BLACKSMITH_HOME': self.temp.name, 'BLACKSMITH_TOKEN': ''})
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def account(self, **overrides):
         return dict({'source': 'blacksmith-cli', 'identity': 'acme', 'organization': 'acme',
                      'free_minutes': 100, 'reserve_minutes': 5, 'token_env': 'BLACKSMITH_TOKEN',
