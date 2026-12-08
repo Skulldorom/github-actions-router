@@ -1,7 +1,11 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -12,4 +16,24 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests -v
+      - name: Compile and validate example configuration
+        run: |
+          python3 -m compileall -q runner_router.py router tests
+          python3 -m router.service validate --config examples/service.json
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build minimal image
+        run: docker build --tag router:ci .
+      - name: Validate packaged CLI inside the image
+        run: |
+          docker run --rm --read-only --cap-drop ALL \
+            -v "$PWD/examples:/config:ro" router:ci validate --config /config/service.json
+      - name: Validate Compose file
+        run: docker compose config --quiet

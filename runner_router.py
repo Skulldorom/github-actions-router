@@ -114,15 +114,6 @@ class GitHub:
             f"/organizations/{org}/settings/billing/usage?year={now.year}&month={now.month}"
         )["usageItems"]
 
-    def publish(self, org, variable, labels):
-        path = f"/orgs/{org}/actions/variables/{variable}"
-        existing = self.request(path)
-        if existing["visibility"] != "selected":
-            raise ValueError("Refusing to update a variable not scoped to selected repositories")
-        value = json.dumps(labels, separators=(",", ":"))
-        if existing["value"] != value:
-            self.request(path, "PATCH", {"name": variable, "value": value})
-
 
 def billing_minutes(rows, multipliers):
     total = Decimal(0)
@@ -153,6 +144,9 @@ def main():
     parser.add_argument("--refresh-github", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.apply:
+        print("Legacy publishing retired. Migrate to router-service once --apply with exact repository scope and an initial value.", file=sys.stderr)
+        return 1
     try:
         config = json.loads(Path(args.config).read_text())
         snapshots = json.loads(Path(args.snapshots).read_text()) if args.snapshots else {}
@@ -184,8 +178,6 @@ def main():
         print(json.dumps(decision, indent=2))
         if decision["labels"] is None:
             return 2
-        if args.apply:
-            GitHub(os.environ.get("ROUTER_WRITE_TOKEN")).publish(org, variable, decision["labels"])
         return 0
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
         print("Router failed: " + type(exc).__name__, file=sys.stderr)

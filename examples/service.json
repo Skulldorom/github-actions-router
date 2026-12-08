@@ -1,0 +1,59 @@
+{
+  "version": 2,
+  "retention_days": 60,
+  "warning_fraction": "0.8",
+  "summary_days": 0,
+  "accounts": {
+    "github-team": {
+      "source": "github-org", "owner": "example-org",
+      "free_usd": "18", "paid_usd": "20", "reserve_usd": "2",
+      "collect_jobs": true, "job_lookback_days": 2, "job_request_budget": 300,
+      "billing_lag_days": 2, "coverage_policy": "reserve", "coverage_reserve_usd": "1",
+      "repo_refresh_seconds": 3600, "unknown_job_seconds": 3600,
+      "sku_classes": {"actions_linux": "included", "actions_linux_arm": "included",
+        "actions_linux_slim": "included", "actions_windows": "included",
+        "actions_macos": "included", "linux_4_core": "paid"}
+    },
+    "blacksmith-account": {
+      "source": "blacksmith-cli", "identity": "example-blacksmith", "organization": "example-org",
+      "token_env": "BLACKSMITH_TOKEN", "cli": "blacksmith",
+      "snapshot_fallback": "/etc/router/blacksmith.json",
+      "free_minutes": 3000, "reserve_minutes": 300, "paid_usd": "50"
+    },
+    "ubicloud-account": {
+      "source": "snapshot", "identity": "example-ubicloud", "path": "/etc/router/ubicloud.json",
+      "free_usd": "2.50", "reserve_usd": "0.25", "paid_usd": "0"
+    }
+  },
+  "providers": {
+    "github-amd64": {"account": "github-team", "kind": "hosted", "architecture": "amd64", "os": "linux",
+      "labels": ["ubuntu-latest"], "workloads": ["light", "standard", "heavy", "docker-amd64"],
+      "rate": "0.006", "sku": "actions_linux", "duration": 240, "allow_untrusted": true},
+    "github-arm64": {"account": "github-team", "kind": "hosted", "architecture": "arm64", "os": "linux",
+      "labels": ["ubuntu-24.04-arm"], "workloads": ["docker-arm64"],
+      "rate": "0.005", "sku": "actions_linux_arm", "duration": 420, "allow_untrusted": true},
+    "blacksmith-amd64": {"account": "blacksmith-account", "kind": "hosted", "architecture": "amd64", "os": "linux",
+      "labels": ["blacksmith-2vcpu-ubuntu-2404"], "workloads": ["standard", "heavy", "docker-amd64"],
+      "rate": "0.004", "duration": 200, "quantum": 60, "minimum": 60},
+    "ubicloud-amd64": {"account": "ubicloud-account", "kind": "hosted", "architecture": "amd64", "os": "linux",
+      "labels": ["ubicloud-standard-2"], "workloads": ["standard"],
+      "rate": "0.002", "duration": 240, "quantum": 60, "minimum": 60}
+  },
+  "routes": [
+    {"org": "example-org", "variable": "CI_RUNNER_LIGHT", "repositories": ["example-org/app"],
+      "architecture": "amd64", "workload": "light", "providers": ["github-amd64"],
+      "initial_value": "[\"ubuntu-latest\"]", "demand_jobs": 5},
+    {"org": "example-org", "variable": "CI_RUNNER_STANDARD", "repositories": ["example-org/app"],
+      "architecture": "amd64", "workload": "standard", "providers": ["github-amd64", "blacksmith-amd64", "ubicloud-amd64"],
+      "initial_value": "[\"ubuntu-latest\"]", "demand_jobs": 8},
+    {"org": "example-org", "variable": "CI_RUNNER_HEAVY", "repositories": ["example-org/app"],
+      "architecture": "amd64", "workload": "heavy", "providers": ["github-amd64", "blacksmith-amd64"],
+      "initial_value": "[\"ubuntu-latest\"]", "demand_jobs": 3},
+    {"org": "example-org", "variable": "CI_RUNNER_DOCKER_AMD64", "repositories": ["example-org/app"],
+      "architecture": "amd64", "workload": "docker-amd64", "providers": ["github-amd64", "blacksmith-amd64"],
+      "initial_value": "[\"ubuntu-latest\"]"},
+    {"org": "example-org", "variable": "CI_RUNNER_DOCKER_ARM64", "repositories": ["example-org/app"],
+      "architecture": "arm64", "workload": "docker-arm64", "providers": ["github-arm64"],
+      "initial_value": "[\"ubuntu-24.04-arm\"]"}
+  ]
+}
