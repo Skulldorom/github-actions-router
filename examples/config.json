@@ -1,0 +1,55 @@
+{
+  "organization": "example-org",
+  "variables": {
+    "amd64": "CI_RUNNER_AMD64",
+    "arm64": "CI_RUNNER_ARM64"
+  },
+  "max_age_seconds": 900,
+  "sku_multipliers": {
+    "Actions Linux": 1,
+    "Actions Windows": 2,
+    "Actions macOS": 10
+  },
+  "providers": [
+    {
+      "name": "github",
+      "type": "github-hosted",
+      "architectures": [
+        "amd64"
+      ],
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "max_minutes": 3000,
+      "reserve_minutes": 300
+    },
+    {
+      "name": "company-runner",
+      "type": "self-hosted",
+      "architectures": [
+        "amd64"
+      ],
+      "labels": [
+        "self-hosted",
+        "linux",
+        "x64",
+        "company-ci"
+      ],
+      "min_idle": 1,
+      "enabled": false
+    },
+    {
+      "name": "third-party",
+      "type": "hosted",
+      "architectures": [
+        "amd64"
+      ],
+      "labels": [
+        "replace-with-provider-label"
+      ],
+      "max_usd": 10,
+      "reserve_usd": 1,
+      "enabled": false
+    }
+  ]
+}
