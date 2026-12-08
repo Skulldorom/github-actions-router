@@ -4,11 +4,19 @@ from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING
 
-from .config import quantity
+from .config import decode, quantity
 from .providers import DATA_ERRORS, Observation
 
 BLOCKED = '["router-blocked"]'
 ZERO = Decimal(0)
+
+
+def canonical(selector):
+    """Structural selector identity: whitespace and object-key order do not matter."""
+    value = decode(selector) if isinstance(selector, str) else selector
+    if not isinstance(value, (list, dict)):
+        raise ValueError('runner selector must be an array or object')
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
 
 
 def key_for(route):
@@ -26,7 +34,16 @@ def value_for(p):
     runs_on = p['labels']
     if 'group' in p:
         runs_on = {'group': p['group'], 'labels': runs_on}
-    return json.dumps(runs_on, separators=(',', ':'))
+    return canonical(runs_on)
+
+
+def free_pool(provider, account):
+    """A hosted GitHub SKU can draw the included pool; self-hosted cost is explicit."""
+    if account['source'].startswith('github-') and provider['kind'] == 'hosted':
+        return account['sku_classes'][provider['sku']] == 'included'
+    if provider['kind'] in ('persistent', 'ephemeral'):
+        return not quantity(provider['rate'])
+    return provider.get('free_eligible', True)
 
 
 @dataclass(frozen=True)
@@ -39,11 +56,17 @@ class Candidate:
 
 
 class Router:
-    def __init__(self, config, state, collectors, observations, now, stats=None, congestion=None):
+    def __init__(self, config, state, collectors, observations, now, stats=None, congestion=None,
+                 queue_times=None, success=None, simulated=False):
         self.config, self.state, self.collectors = config, state, collectors
         self.observations, self.now = observations, now
         self.stats, self.congestion = stats or {}, congestion or {}
+        self.queue_times, self.success = queue_times or {}, success or {}
+        self.simulated = simulated
         self.allocated = defaultdict(lambda: (ZERO, ZERO, ZERO))
+
+    def active(self, key):
+        return self.state.simulated(key) if self.simulated else self.state.active(key)
 
     def reserve_live(self, route, name, sign=1):
         p = self.config['providers'][name]
@@ -52,8 +75,7 @@ class Router:
         forecast = max(quantity(p.get('duration', 60)), self.stats.get((key_for(route), name), ZERO))
         units = billed(p, forecast) * route.get('demand_jobs', 1) * quantity(p.get('multiplier', 1))
         price = units * quantity(p['rate'])
-        free = (a['sku_classes'][p['sku']] == 'included' if a['source'].startswith('github-')
-                else p.get('free_eligible', True))
+        free = free_pool(p, a)
         # The old selector can consume either pool until publishing is verified.
         exposure = (units if price and free and 'free_minutes' in a else ZERO,
                     price if free and 'free_usd' in a else ZERO, price if a.get('paid_usd') else ZERO)
@@ -102,8 +124,7 @@ class Router:
         # relying on partial credits that may not apply to the next job or runner SKU.
         exposure = (ZERO, ZERO, ZERO)
         estimated = ZERO
-        free = (a['sku_classes'][p['sku']] == 'included' if a['source'].startswith('github-')
-                else p.get('free_eligible', True))
+        free = free_pool(p, a)
         if rate:
             if free and 'free_minutes' in a and units * mult <= minutes:
                 exposure = (units * mult, ZERO, ZERO)
@@ -133,19 +154,45 @@ class Router:
         if not candidates:
             return None, rejected, None
         strategy = route.get('strategy', 'quota-first')
+
+        def rank(c):
+            p = self.config['providers'][c.name]
+            a = self.config['accounts'][p['account']]
+            if a['source'].startswith('github-') and free_pool(p, a):
+                return 0  # Included GitHub capacity first.
+            return 1 if c.estimated == 0 else 2
+
+        def score(c):
+            p = self.config['providers'][c.name]
+            reliability = min(Decimal(1), max(Decimal('0.05'), self.success.get((key, c.name), Decimal(1))))
+            queue = Decimal(self.queue_times.get((key, c.name), 0))
+            penalty = queue / 60 * quantity(p['rate']) * quantity(route.get('queue_penalty', '0.5'))
+            return (c.estimated + penalty) / reliability
+
         if strategy == 'quota-first':
-            candidates.sort(key=lambda c: (c.estimated > 0, not any(c.exposure[:2])))
+            candidates.sort(key=rank)
         elif strategy == 'lowest-cost':
-            candidates.sort(key=lambda c: c.estimated)
+            candidates.sort(key=lambda c: (c.estimated, rank(c)))
+        elif strategy == 'performance':
+            candidates.sort(key=lambda c: (score(c), c.estimated, rank(c)))
         choice = candidates[0]
-        active = self.state.active(key)
+        active = self.active(key)
+        if active:
+            try:
+                active = (active[0], canonical(active[1]), active[2])
+            except ValueError:
+                active = None
         if active and active[0] != choice.name:
             old = next((c for c in candidates if c.name == active[0] and c.value == active[1]), None)
-            if old and (self.now - active[2] < route.get('cooldown', 900) or
-                        (strategy == 'lowest-cost' and old.estimated > 0 and
-                         choice.estimated > 0 and old.estimated - choice.estimated <
-                         old.estimated * quantity(route.get('hysteresis', '0.1')))):
-                choice = old
+            if old:
+                elapsed = self.now - active[2]
+                recovered = (route.get('free_recovery', True) and choice.estimated == 0
+                             and old.estimated > 0 and elapsed >= route.get('recovery_grace', 300))
+                marginal = (strategy in ('lowest-cost', 'performance') and old.estimated > 0
+                            and choice.estimated > 0 and old.estimated - choice.estimated <
+                            old.estimated * quantity(route.get('hysteresis', '0.1')))
+                if not recovered and (elapsed < route.get('cooldown', 900) or marginal):
+                    choice = old
         self.allocated[choice.account] = tuple(a + b for a, b in zip(self.allocated[choice.account], choice.exposure))
         baseline = route.get('baseline')
         savings = None

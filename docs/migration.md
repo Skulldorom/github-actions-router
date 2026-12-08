@@ -48,9 +48,9 @@ Use the current static label as the route's `initial_value`, so the first apply 
 
 ## 3. Create accounts and budgets
 
-- GitHub: `source: "github-org"`, `owner`, included compute amount for your plan (`free_usd`), paid ceiling (`paid_usd`), reserve (`reserve_usd`), and every SKU you use in `sku_classes`.
-- Blacksmith/Ubicloud/Sengi: `source: "snapshot"` with a stable identity, free allowance (`free_minutes` or `free_usd`), reserve, and trusted collector path.
-- Add `pending_path` for GitHub to represent queued/in-flight work while billing lags.
+- GitHub: `source: "github-org"`, `owner`, included compute amount for your plan (`free_usd`), paid ceiling (`paid_usd`), reserve (`reserve_usd`), and every SKU you use in `sku_classes`. Keep `collect_jobs` enabled to estimate queued/running work; add `require_job_coverage` if the billing-only fallback is unacceptable.
+- Blacksmith: prefer `source: "blacksmith-cli"` with `organization`, `token_env`, and an optional `snapshot_fallback`; use `source: "snapshot"` for Ubicloud/Sengi or when the CLI is unavailable.
+- `pending_path` remains optional for GitHub when an external trusted collector should overlay queued/in-flight work instead.
 
 Start with a deliberately small `paid_usd` and a large reserve in staging. Remember: these are advisory. Set provider-native budgets and spending limits too.
 

@@ -1,0 +1,29 @@
+# Consumer guard. Keep release/deploy jobs on static trusted labels.
+name: CI
+on: [push, pull_request]
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail fast when runner routing is blocked
+        env:
+          SELECTOR: ${{ vars.CI_RUNNER_STANDARD }}
+        run: |
+          if [ -z "$SELECTOR" ]; then
+            echo "CI_RUNNER_STANDARD is missing" >&2
+            exit 1
+          fi
+          case "$SELECTOR" in
+            *router-blocked*)
+              echo "Runner router blocked: no eligible provider or budget exhausted" >&2
+              exit 1
+              ;;
+          esac
+  build:
+    needs: preflight
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_STANDARD) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: make test

@@ -1,6 +1,11 @@
 services:
   router:
-    build: .
+    build:
+      context: .
+      args:
+        INSTALL_BLACKSMITH: ${INSTALL_BLACKSMITH:-0}
+        BLACKSMITH_INSTALLER: ${BLACKSMITH_INSTALLER:-}
+        BLACKSMITH_INSTALLER_SHA256: ${BLACKSMITH_INSTALLER_SHA256:-}
     init: true
     restart: unless-stopped
     stop_grace_period: 30s
@@ -15,6 +20,11 @@ services:
       ROUTER_WRITE_TOKEN: ${ROUTER_WRITE_TOKEN:-}
       ROUTER_DISCORD_WEBHOOK: ${ROUTER_DISCORD_WEBHOOK:-}
       ROUTER_METRICS: ${ROUTER_METRICS:-}
+    # Pass every supported account credential (for example
+    # ROUTER_BILLING_TOKEN_ACME or BLACKSMITH_TOKEN) without listing each one.
+    env_file:
+      - path: .env
+        required: false
     volumes:
       - router-data:/data
       - ${ROUTER_CONFIG_DIR:-./config}:/etc/router:ro

@@ -48,11 +48,14 @@ Use organization-owned machine credentials, rotate on personnel changes, and sco
 ## Publisher safety
 
 - Apply is explicit: `--apply` or `ROUTER_APPLY=1`. Dry-run is default and makes no write calls.
+- Dry-run tracking uses a separate `simulated` table. It never reads or writes the verified `active` state used by apply mode.
 - Variables must exist with `selected` visibility; `all` and `private` are rejected.
 - Selected repositories must exactly match the route, including case-insensitive comparison; extras and omissions fail closed.
 - Repository-level variables with the same name are rejected for every route repository because they override organization variables.
 - The current value is compared with the last verified active value; an out-of-band value is a conflict, not something to overwrite.
 - A write-ahead intent allows safe recovery after a crash or lost response.
+- Selectors are compared structurally, so whitespace and JSON object-key order cannot trick the expected-value check.
+- Runtime overrides are small transactional writes that do not take the publisher lock and cannot bypass eligibility, trust, budget, or publication checks.
 - Read-back verification checks the value and selected repositories after PATCH.
 - A single-host file lock prevents overlapping schedulers. Multiple containers on the same volume are also serialized.
 - Cooldown and hysteresis reduce churn; switching only changes future job evaluation.
@@ -64,6 +67,8 @@ Residual risk: GitHub's PATCH endpoint has no conditional write. A determined co
 - Unknown, malformed, stale, wrong-identity, or wrong-period data makes an account ineligible.
 - Unknown Actions SKUs fail closed; SKUs must be explicitly classified `included` or `paid`.
 - Missing usage is never zero.
+- GitHub job collection is bounded and idempotent; incomplete coverage is reported and can fail closed. Completed jobs are added only after the newest reported billing day, never on top of reported rows.
+- Blacksmith CLI collection uses explicit arguments, `shell=False`, a minimal environment, a timeout, temporary-file output capped at 4 MiB, a private home, and the token on stdin. Its output is estimated, not verified.
 - Shared pools are allocated once per cycle across routes and organizations.
 - The full forecast is charged to one pool; partial-credit optimism is not used.
 - Reserves are held back; GitHub accounts require a positive USD/USD reserve.
@@ -95,6 +100,7 @@ Residual risk: GitHub's PATCH endpoint has no conditional write. A determined co
 - No exposed ports.
 - Only `/data` and the read-only config mount are writable.
 - No runtime package installation; no third-party Python dependencies.
+- The optional Blacksmith CLI is a separate build arg; it is not installed by default and runs only as UID 10001 with a private home.
 - Health check reads local SQLite only.
 - Secrets via environment; environment is still visible to the container runtime operator. Use a secrets manager where available.
 
@@ -105,7 +111,8 @@ For stricter deployments, pin the base image by digest, run on a dedicated host/
 - Runtime has no pip dependencies.
 - CI pins `actions/checkout` to a commit SHA and disables persisted credentials.
 - The base image is a moving tag; pin a digest and rebuild regularly for security updates.
-- Review changes to `router/providers.py` and `router/service.py` carefully: they contain all network and write paths.
+- Review changes to `router/providers.py` and `router/service.py` carefully: they contain all network, subprocess, and write paths.
+- The optional Blacksmith installer is fetched during build and executes remote code as root. The build requires an explicit URL and SHA-256 and verifies the checksum first; there is no default URL. Prefer a pinned release or a copied verified binary. It is disabled by default.
 - Do not add an adapter that shells out to untrusted input or stores a token in a URL.
 
 ## Logging and notifications

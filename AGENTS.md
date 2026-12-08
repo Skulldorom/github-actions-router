@@ -76,8 +76,20 @@ Migrations or publisher changes require an explicit restart-recovery test using 
 - Use `HTTP` for timeouts, redirects disabled, body limits, rate limits, and backoff.
 - Fetch shared account usage once per cycle; do not duplicate calls per route.
 - Return `Observation`; do not interpret missing fields as zero.
-- Add deterministic tests for malformed data, stale data, rate limits, and unknown SKUs.
+- Add deterministic tests for malformed data, stale data, rate limits, incomplete coverage, and unknown SKUs.
+- For job collectors: bound lookback/pagination, checkpoint scanned run attempts, make retries idempotent, and never add completed jobs on top of billing.
+- For subprocess collectors: explicit argument lists, `shell=False`, bounded output, a timeout, token on stdin (never argv), a private home, and a documented fallback. Pin or vet installers.
 - Document whether the adapter is implemented, experimental, or planned.
+
+## Policy and accounting conventions
+
+- Money and minutes use `Decimal`, never floats.
+- Every rejection, fallback, rollover, dedupe, and recovery path gets a test.
+- `quota-first`, `priority`, `lowest-cost`, and `performance` must remain deterministic; ties keep configured order.
+- Savings are labelled estimated unless they come from verified reported billing.
+- Dry-run state must stay separate from verified apply state.
+- Runtime overrides are validated SQLite writes and must not bypass eligibility, trust, or budgets.
+- `router-blocked` is reserved and cannot be a provider label.
 
 ## Security review triggers
 

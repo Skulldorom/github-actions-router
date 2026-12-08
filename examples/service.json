@@ -6,15 +6,17 @@
   "accounts": {
     "github-team": {
       "source": "github-org", "owner": "example-org",
-      "free_usd": "18", "paid_usd": "0", "reserve_usd": "2",
-      "pending_path": "/etc/router/github-pending.json",
+      "free_usd": "18", "paid_usd": "20", "reserve_usd": "2",
+      "collect_jobs": true, "job_lookback_days": 2,
       "sku_classes": {"actions_linux": "included", "actions_linux_arm": "included",
         "actions_linux_slim": "included", "actions_windows": "included",
         "actions_macos": "included", "linux_4_core": "paid"}
     },
     "blacksmith-account": {
-      "source": "snapshot", "identity": "example-blacksmith", "path": "/etc/router/blacksmith.json",
-      "free_minutes": 3000, "reserve_minutes": 300, "paid_usd": "0"
+      "source": "blacksmith-cli", "identity": "example-blacksmith", "organization": "example-org",
+      "token_env": "BLACKSMITH_TOKEN", "cli": "blacksmith",
+      "snapshot_fallback": "/etc/router/blacksmith.json",
+      "free_minutes": 3000, "reserve_minutes": 300, "paid_usd": "50"
     },
     "ubicloud-account": {
       "source": "snapshot", "identity": "example-ubicloud", "path": "/etc/router/ubicloud.json",

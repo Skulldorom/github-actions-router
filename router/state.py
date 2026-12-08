@@ -16,6 +16,15 @@ MIGRATIONS = (
        CREATE TABLE notifications(key TEXT PRIMARY KEY, status TEXT NOT NULL, sent INTEGER NOT NULL);
        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);''',
     '''CREATE TABLE overrides(key TEXT PRIMARY KEY, provider TEXT NOT NULL, until INTEGER NOT NULL);''',
+    '''CREATE TABLE simulated(key TEXT PRIMARY KEY, provider TEXT NOT NULL, value TEXT NOT NULL, changed INTEGER NOT NULL);
+       CREATE TABLE jobs(identity TEXT PRIMARY KEY, account TEXT NOT NULL, repo TEXT NOT NULL,
+                         run_id INTEGER, attempt INTEGER, job_id INTEGER, name TEXT, labels TEXT,
+                         status TEXT, conclusion TEXT, started INTEGER, completed INTEGER,
+                         duration INTEGER, queue INTEGER, observed INTEGER NOT NULL);
+       CREATE INDEX jobs_account_started ON jobs(account, started);
+       CREATE TABLE job_runs(account TEXT NOT NULL, repo TEXT NOT NULL, run_id INTEGER NOT NULL,
+                              attempt INTEGER NOT NULL, scanned INTEGER NOT NULL,
+                              PRIMARY KEY(account, repo, run_id, attempt));''',
 )
 
 
@@ -66,6 +75,52 @@ class State:
 
     def active(self, key):
         return self.one('SELECT provider, value, changed FROM active WHERE key=?', (key,))
+
+    def simulated(self, key):
+        return self.one('SELECT provider, value, changed FROM simulated WHERE key=?', (key,))
+
+    def simulate(self, key, provider, value, now):
+        """Dry-run state is stored separately and is never read by the publisher."""
+        with self.db:
+            self.db.execute('''INSERT INTO simulated VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET
+                provider=excluded.provider, value=excluded.value, changed=excluded.changed
+                WHERE simulated.provider != excluded.provider OR simulated.value != excluded.value''',
+                            (key, provider, value, now))
+
+    def jobs(self, account):
+        return self.db.execute(
+            '''SELECT identity, repo, run_id, attempt, job_id, name, labels, status, conclusion,
+                      started, completed, duration, queue FROM jobs WHERE account=?''', (account,)).fetchall()
+
+    def save_job(self, account, row, now):
+        with self.db:
+            self.db.execute(
+                '''INSERT INTO jobs(identity, account, repo, run_id, attempt, job_id, name, labels,
+                   status, conclusion, started, completed, duration, queue, observed)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(identity) DO UPDATE SET name=excluded.name, labels=excluded.labels,
+                   status=excluded.status, conclusion=excluded.conclusion, started=excluded.started,
+                   completed=excluded.completed, duration=excluded.duration, queue=excluded.queue,
+                   observed=excluded.observed''',
+                (row['identity'], account, row['repo'], row['run_id'], row['attempt'], row['job_id'],
+                 row['name'], row['labels'], row['status'], row['conclusion'], row['started'],
+                 row['completed'], row['duration'], row['queue'], now))
+
+    def run_scanned(self, account, repo, run_id, attempt):
+        row = self.one('SELECT 1 FROM job_runs WHERE account=? AND repo=? AND run_id=? AND attempt=?',
+                       (account, repo, run_id, attempt))
+        return row is not None
+
+    def mark_run(self, account, repo, run_id, attempt, now):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO job_runs VALUES (?, ?, ?, ?, ?)',
+                            (account, repo, run_id, attempt, now))
+
+    def clean_jobs(self, now, days):
+        cutoff = now - days * 86400
+        with self.db:
+            self.db.execute('DELETE FROM jobs WHERE COALESCE(started, observed) < ?', (cutoff,))
+            self.db.execute('DELETE FROM job_runs WHERE scanned < ?', (cutoff,))
 
     def complete(self, key, provider, value, now):
         with self.db:

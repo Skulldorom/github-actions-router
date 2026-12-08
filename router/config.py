@@ -92,9 +92,9 @@ def validate(c):
     require(isinstance(routes, list) and 0 < len(routes) <= 100)
     identities = set()
     for a in accounts.values():
-        fields(a, "source owner identity period max_age free_minutes free_usd paid_usd reserve_minutes reserve_usd sku_classes path manual token_env organizations pending_path")
+        fields(a, "source owner identity period max_age free_minutes free_usd paid_usd reserve_minutes reserve_usd sku_classes path manual token_env organizations pending_path collect_jobs job_lookback_days require_job_coverage organization cli timeout snapshot_fallback")
         source = a['source']
-        require(source in ('github-org', 'github-enterprise', 'snapshot', 'manual'))
+        require(source in ('github-org', 'github-enterprise', 'snapshot', 'manual', 'blacksmith-cli'))
         identity = a['owner'] if source.startswith('github-') else a['identity']
         require(matches(ORG if source.startswith('github-') else IDENT, identity))
         key = (source if source.startswith('github-') else 'external', identity.lower())
@@ -121,9 +121,26 @@ def validate(c):
             require(all(isinstance(k, str) and k and v in ('included', 'paid')
                         for k, v in a['sku_classes'].items()))
             require(matches(VAR, a.get('token_env', 'ROUTER_BILLING_TOKEN')))
-            require(isinstance(a['pending_path'], str) and bool(a['pending_path']))
+            if 'pending_path' in a:
+                require(isinstance(a['pending_path'], str) and bool(a['pending_path']))
+                # The legacy overlay and autonomous job estimates both model
+                # pending work; never add both and double count it.
+                require(a.get('collect_jobs', True) is False)
+            integer(a.get('job_lookback_days', 2), 1, 31)
+            for flag in ('collect_jobs', 'require_job_coverage'):
+                if flag in a:
+                    require(type(a[flag]) is bool)
+            if a.get('require_job_coverage'):
+                require(a.get('collect_jobs', True))
             if source == 'github-enterprise':
                 strings(a['organizations'], ORG)
+        elif source == 'blacksmith-cli':
+            require(isinstance(a['identity'], str) and matches(IDENT, a['identity']))
+            require(isinstance(a.get('organization'), str) and matches(ORG, a['organization']))
+            require(isinstance(a.get('cli', 'blacksmith'), str) and 0 < len(a['cli']) <= 200)
+            integer(a.get('timeout', 60), 1, 300)
+            if 'snapshot_fallback' in a:
+                require(isinstance(a['snapshot_fallback'], str) and bool(a['snapshot_fallback']))
         elif source == 'snapshot':
             require(isinstance(a['path'], str) and bool(a['path']))
         else:
@@ -133,6 +150,7 @@ def validate(c):
         require(p['account'] in accounts and p['kind'] in ('hosted', 'persistent', 'ephemeral'))
         require(p['architecture'] in ('amd64', 'arm64') and p['os'] in ('linux', 'windows', 'macos'))
         strings(p['labels'], LABEL)
+        require('router-blocked' not in {label.lower() for label in p['labels']})
         strings(p['workloads'], IDENT)
         quantity(p['rate'])
         require(0 < quantity(p.get('duration', 60)) <= 86400)
@@ -140,12 +158,10 @@ def validate(c):
         integer(p.get('quantum', 60), 1, 3600)
         require(p.get('rounding', 'up') in ('up', 'nearest'))
         integer(p.get('minimum', 0), 0, 86400)
-        if accounts[p['account']]['source'].startswith('github-'):
+        if accounts[p['account']]['source'].startswith('github-') and p['kind'] == 'hosted':
+            require(p['sku'] in accounts[p['account']]['sku_classes'] and quantity(p['rate']) > 0)
+            # The GitHub SKU class decides the pool; the flag would be ignored.
             require('free_eligible' not in p)
-            if p['kind'] == 'hosted':
-                require(p['sku'] in accounts[p['account']]['sku_classes'] and quantity(p['rate']) > 0)
-            else:
-                require(quantity(p['rate']) == 0)
         require('group' not in p or p['kind'] == 'persistent')
         for flag in ('free_eligible', 'trusted', 'privileged', 'allow_untrusted'):
             if flag in p:
@@ -162,7 +178,7 @@ def validate(c):
             integer(p['max_queue'], 0, 100000)
     keys = set()
     for r in routes:
-        fields(r, 'org variable repositories architecture os workload providers strategy audience demand_jobs cooldown hysteresis exhaustion initial_value baseline override')
+        fields(r, 'org variable repositories architecture os workload providers strategy audience demand_jobs cooldown hysteresis exhaustion initial_value baseline override free_recovery recovery_grace queue_penalty')
         require(matches(ORG, r['org']) and matches(VAR, r['variable']) and not r['variable'].startswith('GITHUB_'))
         key = (r['org'].lower(), r['variable'])
         require(key not in keys)
@@ -183,8 +199,12 @@ def validate(c):
         require(r.get('override') is None or r['override'] in r['providers'])
         require(r.get('baseline') is None or r['baseline'] in r['providers'])
         require(r.get('audience', 'untrusted') in ('untrusted', 'trusted', 'privileged'))
-        require(r.get('strategy', 'quota-first') in ('priority', 'quota-first', 'lowest-cost'))
+        require(r.get('strategy', 'quota-first') in ('priority', 'quota-first', 'lowest-cost', 'performance'))
         require(r.get('exhaustion', 'block') in ('block', 'hold'))
+        if 'free_recovery' in r:
+            require(type(r['free_recovery']) is bool)
+        integer(r.get('recovery_grace', 300), 0, 86400)
+        quantity(r.get('queue_penalty', '0.5'))
         integer(r.get('demand_jobs', 1), 1, 100000)
         integer(r.get('cooldown', 900), 0, 86400 * 7)
         fraction(r.get('hysteresis', '0.1'))
@@ -213,5 +233,7 @@ def validate_environment(config, apply):
         for a in config['accounts'].values():
             if a['source'] == 'snapshot':
                 require(Path(a['path']).is_file())
-            if a['source'].startswith('github-'):
+            if a['source'] == 'blacksmith-cli' and a.get('snapshot_fallback'):
+                require(Path(a['snapshot_fallback']).is_file())
+            if a['source'].startswith('github-') and a.get('pending_path'):
                 require(Path(a['pending_path']).is_file())

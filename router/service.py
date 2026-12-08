@@ -9,10 +9,10 @@ import threading
 import time
 from dataclasses import asdict, replace
 
-from runner_router import UTC
+from runner_router import UTC, timestamp
 from .config import integer, load, matches, quantity, require, validate, validate_environment
-from .policy import BLOCKED, Router, key_for, value_for
-from .providers import Collectors, DATA_ERRORS, GitHub, HTTP, NotFound, Observation
+from .policy import BLOCKED, Router, canonical, key_for, value_for
+from .providers import Collectors, DATA_ERRORS, GitHub, HTTP, NotFound, Observation, job_statistics
 from .state import State, lock, secure_creation
 
 
@@ -46,19 +46,23 @@ class Publisher:
     def publish(self, route, provider, value, now):
         key = key_for(route)
         path = f'/orgs/{route["org"]}/actions/variables/{route["variable"]}'
+        desired = canonical(value)
         active = self.state.active(key)
         pending = self.state.one('SELECT before, after FROM intent WHERE key=?', (key,))
-        expected = active[1] if active else route['initial_value']
-        current = self.read(route, path)
+        expected = canonical(active[1]) if active else canonical(route['initial_value'])
+        current = canonical(self.read(route, path))
+        accepted = {expected}
+        if pending is not None:
+            accepted |= {canonical(pending[0]), canonical(pending[1])}
         # Recover from a lost response or process death after GitHub applies the PATCH.
-        require(current == expected or (pending is not None and current in pending))
-        changed = current != value
+        require(current in accepted)
+        changed = current != desired
         if changed:
-            self.state.write('INSERT OR REPLACE INTO intent VALUES (?, ?, ?)', (key, current, value))
-            require(self.read(route, path) == current)
-            self.api.request(path, 'PATCH', {'value': value})
-            require(self.read(route, path) == value)
-        self.state.complete(key, provider, value, now)
+            self.state.write('INSERT OR REPLACE INTO intent VALUES (?, ?, ?)', (key, current, desired))
+            require(canonical(self.read(route, path)) == current)
+            self.api.request(path, 'PATCH', {'value': desired})
+            require(canonical(self.read(route, path)) == desired)
+        self.state.complete(key, provider, desired, now)
         return changed
 
 
@@ -89,9 +93,9 @@ class Alerts:
 
 def metrics(path, config, now):
     """Optional trusted pre-aggregated metrics. Invalid feed cannot imply spare capacity."""
-    durations, queues, audit = {}, {}, {}
+    durations, queues, queue_times, success, audit = {}, {}, {}, {}, {}
     if not path:
-        return durations, queues, audit
+        return durations, queues, queue_times, success, audit
     try:
         data = load(path)
         require(0 <= (now - timestamp(data['observed_at'])).total_seconds() <= 900)
@@ -116,13 +120,18 @@ def metrics(path, config, now):
                 if 'avg_seconds' in sample:
                     require(0 < sample['avg_seconds'] <= 86400)
                     durations[idx] = sample['avg_seconds']
+                if 'avg_queue_seconds' in sample:
+                    require(sample['avg_queue_seconds'] <= 86400 * 7)
+                    queue_times[idx] = sample['avg_queue_seconds']
+                if 'success_fraction' in sample:
+                    success[idx] = sample['success_fraction']
                 if 'queued' in val:
                     queues[idx] = sample['queued'] = integer(val['queued'], 0, 1000000)
                 audit.setdefault(key, {})[p] = sample
-    except DATA_ERRORS:
+    except DATA_ERRORS:  # Metrics are optional; never terminate a polling cycle.
         log('metrics_unavailable')
-        return {}, {}, {}
-    return durations, queues, audit
+        return {}, {}, {}, {}, {}
+    return durations, queues, queue_times, success, audit
 
 
 def high_water(state, name, observation):
@@ -171,23 +180,37 @@ def account_status(config, observation, threshold):
 def poll(config, state, http, apply, stopping, now=None, metrics_path=None):
     now = now or dt.datetime.now(UTC)
     epoch = int(now.timestamp())
-    collectors = Collectors(http)
+    collectors = Collectors(http, config=config, state=state)
     alerts = Alerts(http, state, config, True)
     observations = {}
     degraded = False
     for name, a in config['accounts'].items():
         if stopping.is_set():
             return 1
-        obs = observations[name] = high_water(state, name, collectors.collect(name, a, now))
+        obs = high_water(state, name, collectors.collect(name, a, now))
+        if isinstance(obs, Observation):
+            covered = obs.coverage not in ('incomplete', 'reported-only')
+            if not covered:
+                log('usage_coverage_incomplete', account=name, coverage=obs.coverage)
+            alerts.set('coverage/' + name, 'ok' if covered else 'incomplete', epoch)
+            if not covered and a.get('require_job_coverage'):
+                obs = 'incomplete-coverage'
+        observations[name] = obs
         status = account_status(a, obs, quantity(config.get('warning_fraction', '0.8')))
-        state.event(epoch, 'usage', name, {'status': status, 'observation': asdict(obs) if isinstance(obs, Observation) else None})
+        state.event(epoch, 'usage', name, {'status': status,
+                                           'observation': asdict(obs) if isinstance(obs, Observation) else None})
         if status != 'ok':
             log('account_status', account=name, status=status)
         alerts.set('account/' + name, status, epoch)
-    stats, queues, evidence = metrics(metrics_path, config, now)
+    stats, queues, queue_times, success, evidence = metrics(metrics_path, config, now)
+    job_stats, job_queues, job_success = job_statistics(config, state, now)
+    for target, source in ((stats, job_stats), (queue_times, job_queues), (success, job_success)):
+        for idx, value in source.items():
+            target.setdefault(idx, value)
     for key, sample in evidence.items():
         state.event(epoch, 'workload_stats', key, sample)
-    router = Router(config, state, collectors, observations, epoch, stats, queues)
+    router = Router(config, state, collectors, observations, epoch, stats, queues,
+                    queue_times, success, simulated=not apply)
     publisher = Publisher(GitHub(http, os.environ['ROUTER_WRITE_TOKEN']), state) if apply else None
     failed = False
     live = {}
@@ -197,21 +220,20 @@ def poll(config, state, http, apply, stopping, now=None, metrics_path=None):
             key = key_for(route)
             try:
                 publisher.verify_shadows(route)
-                current = publisher.read(route, f'/orgs/{route["org"]}/actions/variables/{route["variable"]}')
-                if current == BLOCKED:
+                current = canonical(publisher.read(route, f'/orgs/{route["org"]}/actions/variables/{route["variable"]}'))
+                if current == canonical(BLOCKED):
                     live[key] = []
                     continue
-                # Compare labels structurally, allowing whitespace in the initial value.
-                canonical = json.dumps(json.loads(current), separators=(',', ':'))
                 owners = [name for name in config['providers']
-                          if json.dumps(json.loads(value_for(config['providers'][name])), separators=(',', ':')) == canonical]
+                          if canonical(value_for(config['providers'][name])) == current]
                 if not owners:
                     # Recover a PATCH applied just before a lost response or crash.
+                    # The intent confirms the selector is ours, but the owner still
+                    # has to be resolvable, or this fails closed.
                     pending = state.one('SELECT after FROM intent WHERE key=?', (key,))
-                    require(pending is not None and pending[0] == canonical)
-                    owners = [name for name in config['providers']
-                              if json.dumps(json.loads(value_for(config['providers'][name])), separators=(',', ':')) == canonical]
-                    state.complete(key, owners[0], canonical, epoch)
+                    require(pending is not None and canonical(pending[0]) == current)
+                    require(bool(owners))
+                state.complete(key, owners[0], current, epoch)
                 require(bool(owners))
                 live[key] = owners
                 for name in owners:
@@ -228,18 +250,55 @@ def poll(config, state, http, apply, stopping, now=None, metrics_path=None):
             return 1
         key = key_for(route)
         previous = live.get(key, [])
-        if len(previous) == 1:
+        previous_state = state.active(key) if apply else state.simulated(key)
+        if not apply and previous_state and previous_state[0] in config['providers']:
+            # Dry-run simulates the same reservation/cooldown behavior against its
+            # own active state instead of pretending nothing is running.
+            try:
+                if canonical(value_for(config['providers'][previous_state[0]])) == canonical(previous_state[1]):
+                    previous = [previous_state[0]]
+            except ValueError:
+                previous = []
+        if len(previous) == 1 and apply:
+            # Preflight reserved every known live selector for all routes. Remove
+            # this route's reservation before deciding, then re-add it if the
+            # selector must stay live during publication.
             router.reserve_live(route, previous[0], -1)
         choice, rejected, savings = router.decide(route)
         if len(previous) == 1 and (not choice or choice.name != previous[0]):
             router.reserve_live(route, previous[0])
-        value = choice.value if choice else BLOCKED
-        provider = choice.name if choice else '!'  # Not a valid provider identifier.
-        decision = {'provider': choice.name if choice else None, 'value': value, 'rejected': rejected,
-                    'estimated_usd_per_job': choice.estimated if choice else None, 'estimated_savings': savings,
+        if choice:
+            value = choice.value
+        elif route.get('exhaustion', 'block') == 'hold' and len(previous) == 1:
+            value = value_for(config['providers'][previous[0]])
+        else:
+            value = BLOCKED
+        held = choice is None and value != BLOCKED
+        provider = choice.name if choice else (previous[0] if held else '!')  # '!' is not a provider.
+        decision = {'provider': choice.name if choice else None, 'value': value, 'held': held, 'rejected': rejected,
+                    'estimated_usd_per_job': choice.estimated if choice else None,
+                    'estimated_savings': savings, 'savings_kind': 'estimated' if savings is not None else None,
+                    'cooldown_bypass': 'free-recovery' if (choice and previous_state and
+                        previous_state[0] in config['providers'] and previous_state[0] != choice.name
+                        and choice.estimated == 0 and
+                        quantity(config['providers'][previous_state[0]]['rate']) > 0) else None,
                     'mode': 'apply' if apply else 'dry-run'}
+        if not apply:
+            # Dry-run keeps its own simulated active state. It never writes GitHub
+            # and is never read by the apply publisher.
+            state.simulate(key, provider, value, epoch)
         state.event(epoch, 'decision', key, decision)
         log('decision', route=key, **decision)
+        if choice is None:
+            alerts.set('switch/' + key, 'blocked', epoch)
+        else:
+            if (previous_state and previous_state[0] in config['providers']
+                    and previous_state[0] != choice.name
+                    and quantity(config['providers'][previous_state[0]]['rate']) > 0
+                    and choice.estimated == 0):
+                log('returned_to_free', route=key, provider=choice.name)
+                alerts.set('recovery/' + key, choice.name, epoch)
+            alerts.set('switch/' + key, choice.name, epoch)
         outcome = 'ok' if choice else 'no-eligible-runner'
         degraded |= choice is None
         if publisher and key not in live:
@@ -248,10 +307,11 @@ def poll(config, state, http, apply, stopping, now=None, metrics_path=None):
             try:
                 active = state.active(key)
                 # Refuse to overwrite a selector replaced after preflight.
-                require(publisher.read(route, f'/orgs/{route["org"]}/actions/variables/{route["variable"]}')
-                        in ([BLOCKED] if not live[key] else [value_for(config['providers'][n]) for n in live[key]]))
+                require(canonical(publisher.read(route, f'/orgs/{route["org"]}/actions/variables/{route["variable"]}'))
+                        in ([canonical(BLOCKED)] if not live[key]
+                            else [canonical(value_for(config['providers'][n])) for n in live[key]]))
                 changed = publisher.publish(route, provider, value, epoch)
-                if changed or not active or active[0] != provider or active[1] != value:
+                if changed or not active or active[0] != provider or canonical(active[1]) != canonical(value):
                     state.event(epoch, 'switch', key, decision)
                     if changed:
                         alerts.set('switch/' + key, provider, epoch)
@@ -265,8 +325,10 @@ def poll(config, state, http, apply, stopping, now=None, metrics_path=None):
         # Fixed UTC buckets; content is bounded independently of account count.
         bucket = epoch // (days * 86400)
         totals = [o.paid for o in observations.values() if isinstance(o, Observation)]
-        alerts.set('summary', f'period {bucket}; observed compute paid USD {sum(totals)}; available reports {len(totals)}/{len(observations)}', epoch)
+        alerts.set('summary', f'period {bucket}; estimated/reported compute paid USD {sum(totals)}; '
+                              f'available reports {len(totals)}/{len(observations)}', epoch)
     state.clean(epoch, config.get('retention_days', 60))
+    state.clean_jobs(epoch, config.get('retention_days', 60))
     state.set_meta('completed', int(time.time()))
     state.set_meta('status', 'publish-failed' if failed else ('degraded' if degraded else 'ok'))
     return 1 if failed else (2 if degraded else 0)
@@ -304,19 +366,23 @@ def main(argv=None):
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: clock.set())
         http = HTTP(clock)
-        with lock(args.db), State(args.db) as state:
-            if args.command == 'override':
+        if args.command == 'override':
+            # Overrides are a separate tiny SQLite transaction and do not need the
+            # publisher lock. The running scheduler remains the sole publisher.
+            with State(args.db) as state:
                 require(isinstance(args.route, str))
                 route = next((r for r in config['routes'] if key_for(r) == args.route), None)
                 require(route is not None)
                 if args.provider:
                     require(args.provider in route['providers'])
                     until = int(time.time()) + integer(args.seconds, 1, 86400 * 7)
-                    state.write('INSERT OR REPLACE INTO overrides VALUES (?, ?, ?)', (args.route, args.provider, until))
+                    state.write('INSERT OR REPLACE INTO overrides VALUES (?, ?, ?)',
+                                (args.route, args.provider, until))
                 else:
                     state.write('DELETE FROM overrides WHERE key=?', (args.route,))
                 state.event(int(time.time()), 'override', args.route, {'provider': args.provider})
                 return 0
+        with lock(args.db), State(args.db) as state:
             validate_environment(config, apply)
             Alerts(http, state, config, True)  # Validate before any provider calls.
             while not clock.is_set():
@@ -324,6 +390,7 @@ def main(argv=None):
                     result = poll(config, state, http, apply, clock, metrics_path=args.metrics)
                 except Exception as exc:  # Keep polling; health becomes stale on repeated failure.
                     log('poll_failed', error=type(exc).__name__)
+                    state.set_meta('status', 'poll-failed')
                     result = 1
                 if args.command == 'once':
                     return result

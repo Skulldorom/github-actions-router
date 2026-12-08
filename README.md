@@ -33,30 +33,32 @@ The router evaluates, for each configured route (organization + variable + workl
 
 1. Provider eligibility: architecture, OS, workload, trust audience, runner-group access, online/idle capacity, queue congestion, observation freshness, availability.
 2. Account budget: included compute/credits, paid budget, safety reserves, already-allocated work in this cycle, and trusted pending/in-flight estimates.
-3. Strategy: free-allowance-first (default), configured priority, or lowest estimated billed cost using observed durations and billing granularity.
-4. Stability: cooldowns and hysteresis avoid switching for small savings or transient differences.
+3. Strategy: quota-first (default), explicit priority, lowest estimated billed cost, or performance-aware (cost adjusted by queue time and observed success rate).
+4. Stability: cooldowns, hysteresis, and a grace period avoid switching for small savings or transient differences. A route on paid capacity returns to free capacity once the grace period elapses, even inside the paid cooldown.
 5. Publication (apply mode only): verify variable scope and repository variables, compare the current value, PATCH, read back and verify. A blocked route receives `["router-blocked"]` unless configured to hold the old selector.
 
-The service never relies on GitHub Actions scheduled workflows. It polls immediately at startup and then every `ROUTER_INTERVAL` seconds (default 300). A process lock plus SQLite WAL state prevents overlapping cycles and conflicting local publishers.
+The service never relies on GitHub Actions scheduled workflows. It polls immediately at startup and then every `ROUTER_INTERVAL` seconds (default 300). A process lock plus SQLite WAL state prevents overlapping cycles and conflicting local publishers. Dry-run keeps a separate simulated active state, so it never corrupts the values used by apply mode.
 
 ## Implemented, experimental, planned
 
 | Capability | State | Notes |
 | --- | --- | --- |
 | GitHub organization/enterprise Actions billing usage | Implemented | Enhanced billing API; classic PAT with admin access required. |
+| GitHub Actions job accounting (`collect_jobs`) | Implemented, experimental shape | Reads queued/running/completed workflow jobs, durations, queue time, labels, identities, attempts; bounded lookback and pagination. |
 | GitHub self-hosted inventory, runner groups, repo visibility, online/idle/utilization | Implemented | Persisted runners only. |
-| Policy engine, workloads, architectures, per-route overrides, multi-org | Implemented | Routes are independent policy entries. |
-| Shared-account accounting, reserves, pending overlay, fail-closed/blocked route | Implemented | See limitations on estimates and hard limits. |
-| Dry-run default, explicit apply, scope verification, read-back, conflict detection | Implemented | No conditional PATCH exists in the GitHub API; a narrow race remains. |
+| Policy engine, workloads, architectures, per-route overrides, multi-org, strategies | Implemented | `priority`, `quota-first`, `lowest-cost`, `performance`. |
+| Shared-account accounting, reserves, job/pending overlays, fail-closed/blocked route | Implemented | See limitations on estimates and hard limits. |
+| Dry-run default, explicit apply, scope verification, read-back, conflict detection | Implemented | Dry-run uses a separate simulated state. |
 | SQLite migrations, retention cleanup, publication intent recovery, locking | Implemented | Single host / local volume only. |
-| Discord notifications, JSON logs, no-HTTP health command | Implemented | Discord webhook optional. |
-| Dockerfile, Compose, Coolify, AMD64 image | Implemented | Non-root, read-only root FS, health check. |
+| Runtime route overrides without stopping the scheduler | Implemented | Small transactional SQLite write; the scheduler remains the only publisher. |
+| Discord notifications, JSON logs, no-HTTP health command | Implemented | Recovery and coverage alerts included. |
+| Dockerfile, Compose, Coolify, AMD64 image | Implemented | Non-root, read-only root FS, health check, `env_file` passthrough. |
 | ARM64 image | Built from a multi-arch base | Hosted CI builds AMD64; ARM64 should be built with Buildx on an ARM runner or QEMU host. |
-| Blacksmith usage | Experimental | Trusted snapshot; use `blacksmith usage --format json` with an organization token. No documented public billing REST API. |
+| Blacksmith usage | Experimental, native CLI collector | `blacksmith usage --format json` invoked directly (no shell), org token on stdin, minimal child environment, timeouts, 4 MiB capped temporary-file output, optional trusted snapshot fallback. CLI JSON shape is not fully documented. |
 | Ubicloud usage | Experimental | Trusted snapshot; no documented runner-billing API. Infrastructure API is not a billing ledger. |
 | Sengi usage | Experimental | Trusted snapshot; no documented billing API found. |
 | Generic third-party snapshot adapter | Implemented | Extensible adapter mapping in `router/providers.py`. |
-| Native vendor collectors, ephemeral autoscaler inventory | Planned | Needs a supported provider API. |
+| Native vendor REST collectors, ephemeral autoscaler inventory | Planned | Needs a supported provider API. |
 | Web dashboard / HTTP API | Planned, intentionally absent | State schema is dashboard-ready. |
 | Hard spend enforcement | Not provided by the router | Use provider-native budgets/spending limits and consumer guards. |
 
@@ -128,9 +130,10 @@ An account is one billing allowance pool. Every provider points at exactly one a
   "source": "github-org",
   "owner": "example-org",
   "free_usd": "18",
-  "paid_usd": "0",
+  "paid_usd": "20",
   "reserve_usd": "2",
-  "pending_path": "/etc/router/github-pending.json",
+  "collect_jobs": true,
+  "job_lookback_days": 2,
   "sku_classes": {
     "actions_linux": "included",
     "actions_linux_arm": "included",
@@ -142,7 +145,7 @@ An account is one billing allowance pool. Every provider points at exactly one a
 
 | Field | Meaning |
 | --- | --- |
-| `source` | `github-org`, `github-enterprise`, `snapshot`, or `manual`. |
+| `source` | `github-org`, `github-enterprise`, `snapshot`, `manual`, or `blacksmith-cli`. |
 | `owner` / `identity` | GitHub owner, or the exact identity that snapshots must echo. Snapshot identity mismatch is rejected. |
 | `period` | `{"day": 1}` (default) or `{"days": 7, "anchor": "2026-12-01T00:00:00Z"}`. GitHub sources must use calendar months. |
 | `free_usd`, `free_minutes` | Included allowance. Mutually exclusive. `free_minutes` is consumed by forecast billable minutes × multipliers. |
@@ -150,11 +153,18 @@ An account is one billing allowance pool. Every provider points at exactly one a
 | `reserve_usd`, `reserve_minutes` | Safety reserve; must be positive for GitHub accounts. |
 | `max_age` | Maximum observation age in seconds (default 900). |
 | `sku_classes` | GitHub only: every Actions minute SKU must be `included` or `paid`, including zero-cost SKUs. Unknown SKUs fail the account closed. |
-| `pending_path` | Trusted overlay for work not yet in reported usage, e.g. queued/in-flight estimates. |
+| `collect_jobs` | GitHub only: derive queued/running job estimates from workflow runs (default true). |
+| `job_lookback_days` | GitHub only: bounded lookback for recent runs (default 2, max 31). |
+| `require_job_coverage` | GitHub only: fail the account closed when job coverage is unavailable instead of falling back to billing only. Requires `collect_jobs`. |
+| `pending_path` | Optional legacy trusted overlay for work not yet in reported usage. Requires `collect_jobs: false` so pending work is never counted twice. |
 | `path` | Snapshot file for `snapshot` accounts. |
 | `manual` | Inline snapshot for tests/manual accounts; same schema as a snapshot file. |
 | `organizations` | Enterprise only: explicit GitHub organizations whose routes may use this pool. |
-| `token_env` | Environment variable holding the billing classic PAT (default `ROUTER_BILLING_TOKEN`). |
+| `token_env` | Environment variable holding the billing classic PAT (default `ROUTER_BILLING_TOKEN`). It is also used for job reads. |
+| `organization` | Blacksmith only: organization slug whose usage is collected and verified in the CLI output. |
+| `cli` | Blacksmith only: executable name/path (default `blacksmith`). Invoked with an explicit argument list, never a shell. |
+| `timeout` | Blacksmith only: subprocess timeout in seconds (default 60). |
+| `snapshot_fallback` | Blacksmith only: optional trusted snapshot used when the CLI is unavailable or its output is invalid. |
 
 Snapshot/overlay schema (times are RFC 3339 with timezone):
 
@@ -208,13 +218,13 @@ Snapshot/overlay schema (times are RFC 3339 with timezone):
 | `duration` | Conservative forecast job duration in seconds when no observed average exists. |
 | `quantum`, `minimum`, `rounding` | Billing granularity: quantum seconds, minimum seconds, `up` or `nearest`. |
 | `multiplier` | Billing multiplier applied to billable minutes (for weighted SKUs). |
-| `free_eligible` | Snapshot providers only; default true. |
+| `free_eligible` | Non-GitHub hosted providers only; default true. Rejected for GitHub-hosted providers because the SKU class decides the pool. |
 | `trusted`, `privileged`, `allow_untrusted` | Trust audience. A privileged runner cannot also allow untrusted work. |
 | `group`, `group_id` | Persistent only. Published as `{"group": ..., "labels": [...]}` and checked against GitHub group visibility and workflow restrictions. |
 | `min_idle`, `max_utilization` | Persistent capacity thresholds. |
 | `max_queue` | Optional per-route/provider queue ceiling from the metrics feed; unknown queue is ineligible. |
 
-Routes may specify `strategy` (`quota-first` default, `priority`, `lowest-cost`), `demand_jobs`, `cooldown` (default 900s), `hysteresis` (default 0.1), `audience` (`untrusted` default, `trusted`, `privileged`), `exhaustion` (`block` default or `hold`), `baseline`, `override`, and `initial_value`.
+Routes may specify `strategy` (`quota-first` default, `priority`, `lowest-cost`, `performance`), `demand_jobs`, `cooldown` (default 900s), `hysteresis` (default 0.1), `free_recovery` (default true), `recovery_grace` (default 300s), `queue_penalty` (default 0.5), `audience` (`untrusted` default, `trusted`, `privileged`), `exhaustion` (`block` default or `hold`), `baseline`, `override`, and `initial_value`. `["router-blocked"]` is reserved and cannot be configured as a provider label.
 
 ### Routes and repository scope
 
@@ -251,14 +261,15 @@ cost             = billable_minutes * rate * multiplier
 - GitHub rounds each job up to a whole minute. That is `quantum: 60, rounding: "up"`.
 - Blacksmith's documented billing rounds to the nearest minute: `rounding: "nearest"`.
 - Sengi documents per-job rounding up: `rounding: "up"`.
-- The forecast uses the larger of the configured `duration` and observed average duration from the trusted metrics feed. This is a conservative estimate, not a quote.
+- The forecast uses the larger of the configured `duration` and observed average duration from the trusted metrics feed or the autonomous job collector. This is a conservative estimate, not a quote.
 - `lowest-cost` compares estimated cost, not the per-minute sticker price. A faster runner at a higher minute rate can win.
-- `quota-first` first prefers candidates that consume no paid budget, then candidates with an included pool, preserving configured order within each group.
+- `quota-first` prefers included GitHub capacity first, then other zero-cost candidates, then paid candidates, preserving configured order within each group.
+- `performance` ranks by estimated cost plus a queue-time penalty, divided by observed success rate. Queue and success come from the trusted metrics feed or completed job history. Unknown success is treated as 1; a floor of 0.05 prevents division by zero.
 - `priority` strictly respects configured order.
 
 Accounts are allocated conservatively in route order within one poll:
 
-1. Reported included usage/credits, paid spend, and pending overlay are subtracted from the account pool.
+1. Reported included usage/credits, paid spend, and pending/job estimates are subtracted from the account pool.
 2. Forecast consumption for each selected route is reserved against exactly one pool.
 3. If the whole forecast does not fit the included pool, the whole job is treated as paid. No partial-credit assumption is made.
 4. Reserves are always held back.
@@ -268,17 +279,30 @@ GitHub's enhanced billing API reports Actions usage by SKU, day, and repository.
 
 Billing periods support calendar months (`day`) and anchored fixed-length periods (`days`). Period rollover is local to the configured timezone-less UTC convention; there is no DST ambiguity.
 
-### Delayed data and pending work
+### Delayed data, autonomous job accounting, and pending work
 
-Billing data lags. The service keeps a per-account high-water mark of reported consumption within a billing period: a later report that regresses (lag/correction) cannot lower the accounted usage. At period rollover the mark resets. `pending_path` lets a trusted collector publish queued/in-flight estimates that are not yet in the ledger. It is:
+Billing data lags. The service keeps a per-account high-water mark of reported consumption within a billing period: a later report that regresses (lag/correction) cannot lower the accounted usage. At period rollover the mark resets.
+
+For `github-org` and `github-enterprise` accounts, `collect_jobs` (default true) derives queued and running work directly from the GitHub Actions API:
+
+- recent workflow runs are listed with a bounded lookback (`job_lookback_days`), one page / 100 runs per organization, one jobs page per attempt, and a 150-request per-account budget; anything larger reports incomplete coverage;
+- each run attempt is checkpointed only after every job row validated; a malformed row cannot hide the attempt forever;
+- queued jobs use the provider forecast duration; in-progress jobs use elapsed time; completed jobs are counted only when they finished after the newest daily billing row, so the billing lag does not create free headroom;
+- job identity is `org/repo#run:attempt:job`, so reruns are counted separately;
+- labels, status, conclusion, start/completion, duration, and queue time are persisted;
+- a missing jobs permission or truncated pagination reports `incomplete` coverage, never zero usage;
+- `require_job_coverage: true` fails the account closed when coverage is incomplete.
+
+The collector is bounded and idempotent but its estimates are still estimates. GitHub does not expose a real-time per-job price feed. The reconciliation rule is **jobs estimate pending usage; the daily billing report replaces it by date.** A completed job at or before the newest reported day is never added on top of the ledger.
+
+`pending_path` remains as an optional legacy overlay for trusted collectors that publish queued/in-flight estimates. It requires `collect_jobs: false` so the two pending models cannot double count. It is:
 
 - strict about period, identity, and freshness;
 - additive to reported paid/credit values;
 - labelled `estimated` or `manual` in state;
-- never inferred from missing data;
-- recommended when `demand_jobs` is greater than the jobs the router can observe.
+- never inferred from missing data.
 
-Without an overlay, repeated polling can admit successive forecasts against an unchanged, lagged ledger. The budget number is therefore advisory. **The router does not enforce a hard spending limit.** Configure provider-native budgets/spending limits and fail-closed consumer guards.
+Without either source, repeated polling can admit successive forecasts against an unchanged, lagged ledger. The budget number is therefore advisory. **The router does not enforce a hard spending limit.** Configure provider-native budgets/spending limits and fail-closed consumer guards.
 
 ## Consumer workflow contract
 
@@ -353,9 +377,13 @@ The image:
 - runs as UID/GID `10001`, root filesystem read-only in Compose, all capabilities dropped;
 - persists `/data/router.sqlite3` on a named volume;
 - has a Docker health check (`router.service health`) and handles `SIGTERM` gracefully;
-- exposes no ports and needs no domain.
+- exposes no ports and needs no domain;
+- passes every referenced credential through Compose `env_file` (`.env`), so multi-org `ROUTER_BILLING_TOKEN_<ORG>` and `BLACKSMITH_TOKEN` work without editing the Compose file;
+- optionally installs the Blacksmith CLI when built with `INSTALL_BLACKSMITH=1`; the base image stays minimal.
 
 `ROUTER_CONFIG_DIR` defaults to `./config`; mount a directory containing `config.json` and snapshots. Keep secrets in the environment, not in the config file.
+
+The `build.args.INSTALL_BLACKSMITH` path requires an explicit `BLACKSMITH_INSTALLER` URL and `BLACKSMITH_INSTALLER_SHA256`. The build fails without both and verifies the checksum before running the installer; there is no mutable default URL. Prefer a pinned release or a mounted, vetted CLI binary. The runtime invokes the CLI with explicit arguments and `shell=False`; it never evaluates installer or dashboard text.
 
 ### Coolify
 
@@ -363,12 +391,12 @@ The image:
 2. Set the Compose file to `compose.yaml`.
 3. Add persistent storage for `/data`.
 4. Add a file mount for `/etc/router` containing `config.json` plus trusted snapshot files; mark it read-only.
-5. Add environment variables as **secrets**: `ROUTER_READ_TOKEN`, `ROUTER_BILLING_TOKEN`, `ROUTER_WRITE_TOKEN`, optional `ROUTER_DISCORD_WEBHOOK`, optional `ROUTER_METRICS`.
+5. Add environment variables as **secrets**: `ROUTER_READ_TOKEN`, `ROUTER_BILLING_TOKEN`, `ROUTER_WRITE_TOKEN`, optional `ROUTER_DISCORD_WEBHOOK`, optional `ROUTER_METRICS`, and any per-account `token_env`/`BLACKSMITH_TOKEN`. Use Coolify's bulk env editor so `env_file` passthrough receives them.
 6. Keep `ROUTER_APPLY=0` for onboarding. Watch logs for at least one full cycle.
 7. Set `ROUTER_APPLY=1` only after variables, scope, and consumer guards are ready. Redeploy.
 8. Do not expose a public port. Use Coolify's logs/health view or `docker exec ... python -m router.service health`.
 
-Coolify's Docker health status is the container health check. During rollout, the first poll runs immediately; `start-period=60s` prevents a slow provider from causing a restart loop. The full runbook, backup/restore, rollover, and outage procedures are in the [operations guide](docs/operations.md).
+Coolify's Docker health status is the container health check. During rollout, the first poll runs immediately; `start-period=60s` prevents a slow provider from causing a restart loop. Health distinguishes `ok`, `degraded` (a route has no eligible runner), and `publish-failed`; a stale last cycle also fails. The full runbook, fresh-volume test, backup/restore, rollover, and outage procedures are in the [operations guide](docs/operations.md).
 
 ### Resource use
 
@@ -421,8 +449,8 @@ Summary as of December 2026 (verify before relying on prices):
 
 | Provider | Native billing API | Integration | Free allowance | Notes |
 | --- | --- | --- | --- | --- |
-| GitHub-hosted | Yes, enhanced billing REST | Implemented | Plan included compute: $12 Free, $18 Pro/Team, $300 Enterprise Cloud/month (public repos free) | Classic PAT; data delayed; billed per job rounded up. |
-| Blacksmith | No documented public billing REST; CLI `blacksmith usage` with org token | Experimental snapshot | 3,000 x64 2-vCPU minutes/month per org | Ubuntu x64 2 vCPU ~$0.004/min, ARM ~$0.0025/min, Windows ~$0.008/min; nearest-minute rounding. |
+| GitHub-hosted | Yes, enhanced billing REST + Actions jobs API | Implemented | Plan included compute: $12 Free, $18 Pro/Team, $300 Enterprise Cloud/month (public repos free) | Classic PAT; data delayed; job estimates reconciled against billing; billed per job rounded up. |
+| Blacksmith | CLI `blacksmith usage --format json` with org token; no documented public billing REST | Experimental native collector | 3,000 x64 2-vCPU minutes/month per org | Ubuntu x64 2 vCPU ~$0.004/min, ARM ~$0.0025/min, Windows ~$0.008/min; nearest-minute rounding; untrusted JSON shape. |
 | Ubicloud | No documented runner billing API | Experimental snapshot | $2.50/month credit (~1,250 standard minutes) | Labels `ubicloud-standard-2`, etc.; API documents infrastructure, not runner usage. |
 | Sengi | No documented billing API found | Experimental snapshot | 3,000 Basic minutes/month | Basic $0.001/min at 2 vCPU; per-job rounding up. |
 | RunsOn or other | Not verified | Generic snapshot | Varies | Add a trusted collector; no endpoint assumptions. |
@@ -478,10 +506,13 @@ router-service serve --config /etc/router/config.json --db /data/router.sqlite3
 # health without HTTP
 router-service health --db /data/router.sqlite3
 
-# manual override for a route (stop the service first; the process lock is exclusive)
+# manual override for a route (safe while the scheduler runs; the scheduler
+# remains the only publisher and the next cycle validates the override)
 router-service override --route example-org/CI_RUNNER_STANDARD --provider blacksmith-amd64 --seconds 3600
 router-service override --route example-org/CI_RUNNER_STANDARD
 ```
+
+Overrides are a small transactional SQLite write and do not take the publisher lock. They are validated against the route's provider list and still flow through normal eligibility, budget, trust, and publication checks.
 
 The legacy `python runner_router.py --config ...` dry-run CLI remains for compatibility. `--apply` exits with an error because publishing now requires scope verification and initial values.
 
@@ -489,9 +520,12 @@ SQLite tables (schema versioned with `PRAGMA user_version`):
 
 - `events` — usage observations, decisions, switches, workload statistics, notification events;
 - `active` — last verified provider/value per route, with change time (cooldown/hysteresis);
+- `simulated` — dry-run equivalent of `active`; never read by apply mode;
+- `jobs` — autonomous job/label/duration/queue observations;
+- `job_runs` — per-run-attempt scan checkpoints (dedupe and bounded rescans);
 - `intent` — publication write-ahead intent for crash recovery;
 - `notifications` — deduplication state;
-- `overrides` — optional manual route overrides;
+- `overrides` — manual route overrides;
 - `meta` — health, cleanup, schema bookkeeping.
 
 Retention (`retention_days`, default 60) cleans events, notifications, and expired overrides once per day, then checkpoints the WAL. Back up with SQLite's online backup or a stopped container:
@@ -527,7 +561,7 @@ python3 -m router.service validate --config examples/service.json
 docker build -t router:local .
 ```
 
-Coverage includes policy priority, fallback, free-first selection, architecture and trust rejection, shared allowances across orgs, pending and paid accounting, billing periods and rollover, granularity/rounding, stale/malformed snapshots, unknown SKUs, API timeouts/retries/rate limits, pagination completeness, runner-group eligibility, persistent capacity, concurrent scheduler locking, conflicting publishers, SQLite migrations and restart recovery, notification deduplication, dry-run/apply, invalid configuration, and secret redaction. All tests mock provider APIs; no live calls, charges, or variable changes.
+Coverage includes policy priority, fallback, free-first selection, architecture and trust rejection, shared allowances across orgs, pending and paid accounting, billing periods and rollover, granularity/rounding, stale/malformed snapshots, unknown SKUs, API timeouts/retries/rate limits (including credential-scoped limits and non-retried writes), pagination completeness, runner-group eligibility, persistent capacity, concurrent scheduler locking, conflicting publishers, SQLite migrations and restart recovery, notification deduplication, dry-run/apply state separation, runtime overrides, GitHub job collection/checkpointing/incomplete coverage, Blacksmith CLI argument/stdin/timeout/fallback behavior, selector canonicalization, free-capacity recovery, and secret redaction. All tests mock provider APIs; no live calls, charges, or variable changes.
 
 CI conventions (also in [AGENTS.md](AGENTS.md)):
 
@@ -547,7 +581,7 @@ CI conventions (also in [AGENTS.md](AGENTS.md)):
 | `health` fails after start | First poll has not completed, provider calls are failing, or status is `poll-failed`; check JSON logs. |
 | Container restarts | Startup validation failed (missing tokens/config), config invalid, or image/volume permissions. Check logs; UID 10001 must own `/data`. |
 | Provider remains selected at zero | It should not: exhausted candidates are removed and the route is blocked (default) or held. If apply is off, only logs change. |
-| Billing seems low | Billing data lags. Configure `pending_path`; do not assume missing data is zero. |
+| Billing seems low | Billing data lags. Enable `collect_jobs` or configure `pending_path`; do not assume missing data is zero. |
 | Jobs queue forever | The route is `router-blocked`; use the consumer guard. Also verify labels/groups exactly match a real runner. |
 
 ## Migration from static labels
@@ -572,9 +606,10 @@ A static-label organization can also skip dynamic routing entirely and use this 
 - **One writer.** Exclusive ownership of managed variables is assumed. GitHub's PATCH has no conditional write; a concurrent external writer can race between verification and update.
 - **Repository scope is exact and pre-created.** The service does not create variables, repos, runner groups, or tokens, and does not manage repository-scoped variables.
 - **Persistent only for self-hosted inventory.** ARC/scale-to-zero needs a trusted snapshot until an adapter exists.
-- **Vendor integrations are snapshot-based.** Blacksmith/Ubicloud/Sengi do not expose documented runner-billing REST APIs we could verify. CLI output or dashboard exports must be collected by a trusted job. A snapshot is only as trustworthy as its producer.
+- **Vendor integrations are snapshot-based unless noted.** Blacksmith has an experimental native CLI collector; its JSON shape is not fully documented, so parsing is defensive and a trusted snapshot fallback is recommended. Ubicloud/Sengi remain trusted-snapshot only. A snapshot is only as trustworthy as its producer.
 - **Included compute is modeled in USD** for GitHub's enhanced billing platform, not legacy minute counters. Public repositories' free use can make the report show zero; do not infer a pool balance from that alone.
-- **Metrics are optional and trusted.** There is no built-in job-duration or queue collector. Without it, forecasts use `duration` and `demand_jobs`.
+- **Job estimates are not billed truth.** Queued/in-progress durations are forecasts. Completed work is counted only after the newest reported billing day; a late or corrected billing report is handled by the high-water mark.
+- **Metrics are optional and trusted.** There is no built-in queue exporter; the GitHub job collector supplies recent job data where its permission is available. Without either source, forecasts use `duration` and `demand_jobs`.
 - **ARM64 image is not built in the standard hosted CI job.** Build with an ARM runner or QEMU if you need a published ARM image.
 - **Blocked jobs queue.** The consumer guard is required for a fast failure.
 - **No dashboard.** Data is in SQLite and logs; a dashboard can be added without changing the publisher interface.
@@ -583,13 +618,16 @@ A static-label organization can also skip dynamic routing entirely and use this 
 
 Validation is recorded on the draft pull request. Local evidence on this branch:
 
-- `python3 -m unittest discover -s tests -v` — all tests passed (see PR for counts).
-- `python3 -m router.service validate --config examples/service.json` — valid.
-- `docker build` — AMD64 image built; `validate` and packaged CLI executed in the image.
-- `docker compose config` — valid.
-- Compose startup, health check, graceful stop, and restart recovery — see PR evidence.
-- Billing-cycle simulation — see PR evidence: month rollover, shared account, pending overlay, exhaustion and blocked publication.
-- Independent security review completed; actionable findings were incorporated (trust boundary, shared usage, publisher recovery, snapshot identity, rate-limit isolation, malformed input handling).
+- `python3 -m compileall -q runner_router.py router tests` — pass.
+- `python3 -m unittest discover -s tests -v` — 80 tests on Python 3.11 and 3.13, all mocked, pass.
+- `python3 -m router.service validate --config examples/service.json` — valid (5 routes, 3 accounts).
+- `python3 -m router.service validate --config examples/snapshot-only.json` — valid (1 route, 1 account).
+- `docker build -t router:prod-audit .` — AMD64 image built; minimal (Blacksmith installer disabled).
+- `docker compose config --quiet` — valid, including optional `env_file` passthrough.
+- Fresh-volume Compose smoke: started in dry-run, reached `healthy`, decision logged, SIGTERM exit 0, restart reached `healthy`, `health` reported `ok` with recovered state.
+- Billing-cycle simulation tests cover month rollover, shared accounts, pending/estimated usage, exhaustion, and blocked publication.
+- Two independent audits were incorporated. Findings fixed in this revision include: run checkpoint before job persistence; unknown live selector plus matching intent aborting the poll; router credentials inherited by the Blacksmith CLI; unbounded CLI stdout in memory; unpinned installer; `free_eligible` silently ignored for GitHub-hosted providers; dead pagination branch; completed jobs invisible during the billing lag; per-cycle job request budget; Blacksmith identity echo required; ambiguous job-to-provider mapping fails safe.
+- ARM64 build/runtime was **not** validated on this x86 host (no QEMU/binfmt). Build with an ARM runner or QEMU host before publishing an ARM image.
 - Hosted CI result — see PR checks.
 
 ## References

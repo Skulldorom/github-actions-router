@@ -21,12 +21,18 @@ The container command must be `serve`. Do not use `once` with `restart: unless-s
 | `ROUTER_INTERVAL` | `300` | no | Seconds between polls. |
 | `ROUTER_APPLY` | `0` | no | `1` enables publishing. `--apply` also enables it for a CLI run. |
 | `ROUTER_READ_TOKEN` | empty | for persistent runners and shadow checks | Organization runner/group/repo read token. |
-| `ROUTER_BILLING_TOKEN` | empty | for GitHub accounts | Classic PAT for billing usage, unless the account sets `token_env`. |
+| `ROUTER_BILLING_TOKEN` | empty | for GitHub accounts | Classic PAT for billing usage and job reads, unless the account sets `token_env`. |
 | `ROUTER_WRITE_TOKEN` | empty | in apply mode | Organization variables write token; must differ from readers. |
+| `<account token_env>` | empty | per account | Any per-account credential named in `token_env` (for example `ROUTER_BILLING_TOKEN_ACME`). |
+| `BLACKSMITH_TOKEN` | empty | for Blacksmith CLI | Organization API token, passed on stdin. Name is configurable via `token_env`. |
+| `BLACKSMITH_HOME` | `/data/blacksmith` | no | Private home for the CLI profile/config. |
+| `INSTALL_BLACKSMITH` | `0` | no | Build arg; `1` installs the CLI into the image. Requires both installer args below. |
+| `BLACKSMITH_INSTALLER` | empty | with install | Pinned installer URL. |
+| `BLACKSMITH_INSTALLER_SHA256` | empty | with install | SHA-256 of the installer; verified during the build. |
 | `ROUTER_DISCORD_WEBHOOK` | empty | no | Discord webhook URL. Used in dry-run and apply; validated at startup. |
 | `ROUTER_METRICS` | empty | no | Trusted metrics JSON path. |
 
-Secrets belong in Coolify's secret store, Docker secrets, or the host environment. Never commit `.env`.
+Secrets belong in Coolify's secret store, Docker secrets, or the host environment. Never commit `.env`. Compose passes `.env` through `env_file` so any credential referenced by `token_env` works without editing the Compose file. This uses the `env_file.required: false` syntax, which needs Docker Compose v2.24 or newer.
 
 ## Docker Compose
 
@@ -34,7 +40,7 @@ Secrets belong in Coolify's secret store, Docker secrets, or the host environmen
 cp .env.example .env
 mkdir -p config
 cp examples/service.json config/config.json
-# create the snapshot/overlay files referenced by config.json
+# create any snapshot/fallback files referenced by config.json
 $EDITOR config/config.json
 docker compose config
 docker compose up -d --build
@@ -47,11 +53,30 @@ The Compose file uses:
 - `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`;
 - a named volume at `/data`;
 - a read-only config directory at `/etc/router`;
+- `env_file: .env` (optional) for arbitrary per-account credentials, plus explicit known variables;
 - `restart: unless-stopped`, `init: true`, `stop_grace_period: 30s`;
 - `HEALTHCHECK` from the image;
 - bounded json-file logs (5 MB × 2).
 
-The build needs no network at runtime and no package manager inside the image. There is no published port.
+The build needs no network at runtime and no package manager inside the image. There is no published port. `INSTALL_BLACKSMITH=1` is an optional build arg and requires a pinned installer URL plus SHA-256; leave it `0` if you use snapshots only.
+
+### Fresh-volume smoke test
+
+Before trusting a deployment:
+
+```sh
+docker compose down -v
+docker compose up -d --build
+# wait for the first poll, then:
+docker compose ps
+docker compose logs --no-color --tail=100
+docker inspect --format '{{json .State.Health}}' "$(docker compose ps -q router)"
+docker compose stop router
+docker compose start router
+docker inspect --format '{{json .State.Health}}' "$(docker compose ps -q router)"
+```
+
+Confirm the database is created under ownership `10001`, the health check goes healthy, SIGTERM stops cleanly, and the restarted process recovers active selectors. Never enable apply against a real organization during this test.
 
 ### Multi-architecture
 
@@ -91,10 +116,10 @@ Startup performs, in order:
 
 Health is based on the last completed poll and status:
 
-- healthy: `ok` or `degraded`, last completion within `max(180, 3 × interval)` seconds;
-- unhealthy: missing/stale completion, `poll-failed`, or unreadable DB.
+- healthy (exit 0): `ok` or `degraded`, last completion within `max(180, 3 × interval)` seconds;
+- unhealthy (exit 1): missing/stale completion, `poll-failed`, `publish-failed`, or unreadable DB.
 
-`degraded` means no eligible provider on at least one route, but the publish path itself is working. It is healthy by design: a fail-closed route is an expected outcome. Alert on `degraded` if you want notification, but do not restart-loop the container for it.
+`degraded` means no eligible provider on at least one route, but the publish path itself is working. It is healthy by design: a fail-closed route is an expected outcome. `publish-failed` means a write or preflight failed; keep it unhealthy so orchestration can react. Alert on `degraded` if you want notification, but do not restart-loop the container for it. Incomplete job/billing coverage produces a `coverage/<account>` notification and, with `require_job_coverage`, a degraded account.
 
 ## First-run dry-run checklist
 
@@ -186,10 +211,23 @@ Suggested container limits for a few dozen routes: 128–256 MB memory, 0.25–0
 ## Rate limits and API outages
 
 - GET retries: 3 attempts, exponential backoff 1s/2s.
-- HTTP 429 and primary rate-limit 403 honor `Retry-After` and `X-RateLimit-Reset`; backoff is tracked per credential for primary limits, so a read-token limit does not block writes.
-- Other 4xx fail immediately; 5xx retry.
+- HTTP 429 and primary rate-limit 403 honor `Retry-After` and `X-RateLimit-Reset`.
+- Limits are tracked per `(host, credential)`; a read-token limit does not block the write token. An unauthenticated request falls back to a host-wide key.
+- Other 401/403 and 404 fail immediately; 5xx retry. PATCH/POST are never retried automatically because their outcome is ambiguous.
+- Response bodies are bounded; redirects are disabled.
 - Missing/stale data makes providers ineligible; no provider means `router-blocked` (default) or hold.
+- Incomplete GitHub job coverage is reported and, if required, fails the account closed. It never becomes zero usage.
 - A failed publish leaves the previous selector and records failure; later routes continue only with conservative accounting for known live selectors.
+
+## Runtime overrides
+
+```sh
+python -m router.service override --route example-org/CI_RUNNER_STANDARD \
+  --provider blacksmith-amd64 --seconds 3600
+python -m router.service override --route example-org/CI_RUNNER_STANDARD  # clear
+```
+
+The override is a small SQLite transaction and does not take the publisher lock, so it is safe while `serve` runs. It does not bypass eligibility, trust, budget, cooldown except for free recovery, or publication checks. The scheduler remains the only writer.
 
 ## Discord operations
 

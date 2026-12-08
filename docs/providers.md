@@ -8,16 +8,18 @@ Every account is backed by a **collector** that returns one `Observation` per po
 
 | Account source | Collector | Data class |
 | --- | --- | --- |
-| `github-org` | GitHub enhanced billing usage + pending overlay | `reported-plus-overlay` |
-| `github-enterprise` | Enterprise enhanced billing usage + pending overlay | `reported-plus-overlay` |
+| `github-org` | GitHub enhanced billing usage + either autonomous job estimates or optional pending overlay | `reported`, `reported+jobs`, `reported-only`, `reported+overlay` |
+| `github-enterprise` | Enterprise enhanced billing usage, same job/overlay choice | same as above |
 | `snapshot` | Trusted JSON file | Snapshot `source` verbatim (`measured`, `estimated`, `manual`) |
 | `manual` | Inline JSON in the account | `manual` |
+| `blacksmith-cli` | `blacksmith usage --format json` subprocess + optional snapshot fallback | `estimated` / `blacksmith-cli` |
 
 An observation contains:
 
 ```text
 period_start, period_end, observed_at
-source: measured | estimated | manual | reported | reported-plus-overlay
+source: measured | estimated | manual | reported
+coverage: reported | reported+jobs | reported+overlay | jobs | incomplete ...
 available: bool
 minutes, credits, paid            # reported consumption
 pending_minutes, pending_usd, pending_paid  # estimated queued/in-flight
@@ -57,7 +59,30 @@ The router:
 - treats `netAmount` as paid spend;
 - ignores non-minute Actions SKUs (storage, etc.) rather than counting them as minutes;
 - validates each row's date is within the configured month and does not accept future rows;
-- adds a trusted pending overlay for queued/in-flight estimates.
+- optionally derives queued/running job estimates (`collect_jobs`) from the Actions API;
+- adds an optional trusted pending overlay for legacy/external estimates.
+
+### Job accounting
+
+When `collect_jobs` is enabled (the default for GitHub accounts), the collector reads:
+
+- `GET /orgs/{org}/actions/runs?created=>=YYYY-MM-DD` (or each organization for an enterprise account);
+- `GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs`.
+
+Bounds and rules:
+
+- one runs page per organization per cycle and a hard limit of 100 runs; more runs report `incomplete` rather than sampling;
+- one jobs page per run attempt and a total budget of 150 job API requests per account per cycle; exceeding either reports `incomplete`;
+- a configured lookback (`job_lookback_days`, default 2);
+- `per_page=100`; an incomplete page count or over-limit result is reported as `incomplete`, not zero;
+- each `(repo, run, attempt)` is checkpointed only after every job row validated, so a malformed row cannot hide the attempt forever; completed attempts are skipped on later polls;
+- queued jobs forecast the provider `duration`; in-progress jobs use elapsed time; completed jobs are added only when they finished after the newest daily billing row, which bridges the billing lag without double counting;
+- reruns are distinct identities (`org/repo#run:attempt:job`);
+- labels, status, conclusion, start/completion, duration, and queue seconds are stored in `jobs`;
+- completed jobs feed bounded (7-day, 5,000-row) duration, queue, and success-rate samples into policy; three samples are required before they replace configured forecasts;
+- any permission/HTTP/shape error degrades coverage. With `require_job_coverage: true`, the account becomes ineligible instead of silently falling back.
+
+`ROUTER_BILLING_TOKEN` (or the account's `token_env`) is used for both billing and job reads. If that credential lacks Actions read, coverage is incomplete; do not treat it as zero usage.
 
 **Important interpretation:** GitHub's current documentation describes an included **compute usage** amount in USD per plan, not a fixed minute count (public-repository standard runners are free). The router models this as `free_usd`. A legacy minute-only model is not exposed because it would misrepresent current billing for Windows/macOS/larger runners. Do not configure both `free_usd` and `free_minutes`.
 
@@ -103,7 +128,7 @@ GitHub documents included usage being blocked when the quota is exhausted unless
 
 ## Blacksmith
 
-Status: **experimental, trusted snapshot**.
+Status: **experimental native CLI collector**, with an optional trusted snapshot fallback.
 
 Verified capabilities:
 
@@ -115,14 +140,28 @@ Verified capabilities:
 - Free minutes are consumed as weighted x64 2-vCPU minutes; macOS/larger runners consume ratios. Keep `multiplier` and `free_minutes` conservative, and verify the current ratio table.
 - Right-sizing/flex scheduling can change effective cost and duration; the router uses observed durations when available and a configured forecast otherwise.
 
-What this service does **not** do: call an undocumented Blacksmith HTTP API, mint tokens, or parse CLI output automatically. Produce a snapshot with a trusted collector:
+What this service does:
+
+- invokes the CLI directly (no shell) with `usage --format json --start-time ... --end-time ...`;
+- optionally authenticates first with `auth login --api-token - --non-interactive --organization <slug>`, passing the token on stdin (never argv);
+- passes only a minimal child environment (`PATH`, `HOME`, `LANG`, `BLACKSMITH_*`); router tokens and webhook URLs are not inherited;
+- sets `BLACKSMITH_DISABLE_AUTO_UPDATE=1`, a private `HOME`, and a timeout;
+- captures stdout to a temporary file and rejects anything over 4 MiB, so output cannot exhaust memory; stderr is discarded to avoid leaking credentials;
+- requires an organization echo (`organization`, `org`, `org_slug`, or `orgSlug`) and compares it exactly;
+- extracts one unambiguous total `billingMinutes`/`minutes` and `estimatedCost`/`cost` value defensively;
+- marks the observation `estimated`, not verified;
+- falls back to `snapshot_fallback` only when configured and the CLI fails or emits invalid data.
+
+The CLI JSON schema is not fully documented. The parser intentionally rejects missing/ambiguous totals rather than guessing. Inspect your CLI version's output before relying on it. Fields are documented as jobs, billable minutes, billing minutes, runtime minutes, and estimated cost.
+
+Recommended fallback collector:
 
 ```sh
 blacksmith usage --since 30d --breakdown-by runner_type --format json > /secure/blacksmith-usage.json
 blacksmith runners catalog --format json > /secure/blacksmith-catalog.json
 ```
 
-Map the current period's billable minutes/estimated cost into the snapshot schema. Fields in the CLI JSON are documented as jobs, billable minutes, billing minutes, runtime minutes, and estimated cost; inspect the actual output version and do not hard-code guessed field names. Account identity must be stable and match `identity`.
+Map the current period's billable minutes/estimated cost into the snapshot schema. Account identity must be stable and match `identity`. Storage (`blacksmith usage storage`) is separate and not modelled here.
 
 ## Ubicloud
 
@@ -209,7 +248,9 @@ If another writer changes the variable between the final read and PATCH, the rou
 
 - Snapshot files must be written atomically, with a stable identity and the exact current period.
 - The service enforces a maximum age and maximum file size, rejects non-finite numbers and duplicate keys, and never treats a missing file/field as zero.
-- The pending overlay is additive and is the only supported way to model queued/in-flight work not yet in reported billing.
-- Metrics are optional, trusted, and discarded as a whole if malformed or stale. They cannot increase capacity; they only change forecasts, queue ceilings, and estimated cost.
+- `pending_path` is an optional legacy overlay and requires `collect_jobs: false`; using both would double count queued/in-flight work.
+- The job collector and `pending_path` overlay are additive to reported billing only for pending/unreported work. Completed jobs are not added again.
+- The job collector is bounded and idempotent; reruns are distinct attempts. Unknown/incomplete coverage is an error, never zero.
+- Metrics are optional, trusted, and discarded as a whole if malformed or stale. They cannot increase capacity; they only change forecasts, queue ceilings, estimated cost, and strategy ranking.
 
 All prices and free allowances in this document are research notes, not contractual values. Provider terms control billing.
