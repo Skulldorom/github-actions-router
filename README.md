@@ -1,55 +1,40 @@
 # GitHub Actions Router
 
-**Use your included CI minutes first. Switch to alternative runners when your policy calls for it.**
+A dependency-free Python 3.11+ routing prototype for GitHub-hosted, self-hosted and third-party runners. Runs as a CLI or from a trusted scheduler; no server required.
 
-A provider-agnostic, cost-aware routing project for GitHub Actions, designed to help teams balance CI spending, runner capacity and infrastructure ownership.
+## Quick start
 
-> **Early development:** The initial Python implementation is under review in [PR #1](https://github.com/Skulldorom/github-actions-router/pull/1). No production-ready release is available yet.
-
-## How it works
-
-The proposed router evaluates providers in your configured priority order and publishes the selected runner labels to an organization-level GitHub Actions variable.
-
-```mermaid
-flowchart TD
-    A[Evaluate runner policy] --> B{GitHub allowance available?}
-    B -->|Yes| C[GitHub-hosted]
-    B -->|No| D{Self-hosted capacity available?}
-    D -->|Yes| E[Self-hosted]
-    D -->|No| F{Third-party budget available?}
-    F -->|Yes| G[Third-party runner]
-    F -->|No| H[No eligible provider - alert required]
+```sh
+uv run --no-project python runner_router.py --config examples/config.json --refresh-github
+python -m unittest discover -s tests -v
 ```
 
-This is one example policy; provider order is configurable.
+Copy the example configuration, set your organization, verify all billing SKU multipliers against your billing plan, and configure labels and limits. Set ROUTER_READ_TOKEN with access to organization billing and self-hosted runner inventory. GitHub billing quantities are weighted using explicit SKU mappings; unknown minute SKUs reject that provider rather than silently undercounting. Billing data can lag; reserve minutes for in-flight jobs and release workloads. Check the organization's billing cycle (the prototype assumes UTC calendar months).
 
-## Features and roadmap
+The CLI is dry-run by default. For third-party providers supply a JSON snapshot file via --snapshots from a trusted collector. Example shape:
 
-| Capability | Status |
-|---|---|
-| Priority-based routing and AMD64/ARM64 policies | Initial implementation in PR #1 |
-| GitHub billing observations and usage buffers | Initial implementation in PR #1 |
-| Persistent self-hosted runner inventory | Initial implementation in PR #1 |
-| Dry-run and opt-in variable publishing | Initial implementation in PR #1 |
-| Generic third-party usage snapshots | Initial implementation in PR #1 |
-| Ubicloud, Blacksmith and Sengi native collectors | Planned |
-| Coolify ephemeral runner capacity integration | Planned |
-| Automated scheduling, notifications and repository overrides | Planned |
+```json
+{"third-party":{"period":"2026-12","observed_at":"2026-12-08T10:00:00+00:00","available":true,"used_minutes":100,"used_usd":"0.25"}}
+```
 
-## Intended usage
+Each enabled provider is considered in configuration order; stale, missing, exhausted or unavailable observations are rejected. For persistent self-hosted runners, live matching online idle runners are counted. Organization inventory does not prove repository access; restrict labels and runner groups to intended repositories. Scale-to-zero ephemeral runners need an external capacity adapter (not included). Paid and free tiers can be separate policy entries but must share the same account usage source and appropriate limits.
 
-Consumer workflows will select runners using a JSON-array organization variable:
+## Applying a decision
+
+Create organization variables CI_RUNNER_AMD64 and CI_RUNNER_ARM64 scoped to selected trusted repositories; initialize their values to JSON arrays, e.g. ["ubuntu-latest"]. Use a separate ROUTER_WRITE_TOKEN with organization Variables write permission. The CLI only updates existing selected-scope variables, with explicit --apply. Keep credentials in a trusted private management repository or external scheduler, never in a public PR workflow. Run one scheduler per target variable and serialize invocations.
+
+In consumer workflows:
 
 ```yaml
 runs-on: ${{ fromJSON(vars.CI_RUNNER_AMD64) }}
 ```
 
-The initial implementation uses Python 3.11+ and has no external runtime dependencies. See [the development branch documentation](https://github.com/Skulldorom/github-actions-router/blob/feat/router-core/README.md) for configuration, examples and testing instructions.
+Use hardcoded GitHub labels for release/deployment/control-plane jobs. Never route untrusted PRs to persistent runners or runners with production secrets. Runner selection changes future workflow runs only. There is no automatic requeue or per-job reservation.
 
-## Security and limitations
+Exit 2 means no eligible provider; the CLI leaves existing variables unchanged. **This is not a hard spending stop:** stop new jobs separately or use provider-enforced limits. Exit 1 means configuration/API failure. Alert on either exit. Verify runner permissions and current API behavior before enabling writes.
 
-Routing decisions are advisory, not hard billing caps. Usage reports may lag; queued and running jobs are not automatically migrated. If no provider qualifies, the prototype exits without changing the existing variable. Separate enforcement is needed to stop spending. Keep credentials in a trusted management environment and never expose persistent runners or production secrets to untrusted pull requests.
+## Scope
 
-## Contributing
+Implemented: policy selection, architecture filtering, safe manual override, usage freshness and budget buffers, GitHub billing and persistent runner inventory, opt-in variable publishing, generic external snapshot interface.
 
-Issues and pull requests are welcome. Provider integrations should be independently testable, use least-privilege credentials and reject stale or unknown usage rather than assume it is zero.
+Not implemented: native vendor billing collectors (Ubicloud, Blacksmith, Sengi), Discord alerts, scheduled deployment, hard budget enforcement, repository overrides, ephemeral capacity integration or live integration validation. See official GitHub REST documentation for [billing](https://docs.github.com/en/rest/billing/usage), [variables](https://docs.github.com/en/rest/actions/variables) and [runners](https://docs.github.com/en/rest/actions/self-hosted-runners).
