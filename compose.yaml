@@ -1,0 +1,26 @@
+services:
+  router:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      ROUTER_INTERVAL: ${ROUTER_INTERVAL:-300}
+      ROUTER_APPLY: ${ROUTER_APPLY:-0}
+      ROUTER_READ_TOKEN: ${ROUTER_READ_TOKEN:-}
+      ROUTER_BILLING_TOKEN: ${ROUTER_BILLING_TOKEN:-}
+      ROUTER_WRITE_TOKEN: ${ROUTER_WRITE_TOKEN:-}
+      ROUTER_DISCORD_WEBHOOK: ${ROUTER_DISCORD_WEBHOOK:-}
+      ROUTER_METRICS: ${ROUTER_METRICS:-}
+    volumes:
+      - router-data:/data
+      - ${ROUTER_CONFIG_DIR:-./config}:/etc/router:ro
+    logging:
+      options:
+        max-size: '5m'
+        max-file: '2'
+volumes:
+  router-data:

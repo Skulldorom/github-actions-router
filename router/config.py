@@ -1,0 +1,217 @@
+"""Service configuration and billing period arithmetic."""
+import calendar
+import datetime as dt
+import json
+import os
+import re
+from pathlib import Path
+
+from runner_router import UTC, number, timestamp
+
+IDENT = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
+ORG = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+REPO = ORG + r"/[A-Za-z0-9_.-]{1,100}"
+VAR = r"[A-Z_][A-Z0-9_]{0,99}"
+LABEL = r"[A-Za-z0-9][A-Za-z0-9_.:+@ /=-]{0,127}"
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("invalid configuration or data")
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def fields(obj, allowed):
+    require(isinstance(obj, dict) and obj.keys() <= set(allowed.split()))
+
+
+def integer(value, low, high):
+    require(type(value) is int and low <= value <= high)
+    return value
+
+
+def quantity(value):
+    n = number(value)
+    require(n <= 10**12)
+    return n
+
+
+def fraction(value):
+    n = quantity(value)
+    require(n <= 1)
+    return n
+
+
+def strings(values, pattern):
+    require(isinstance(values, list) and 0 < len(values) <= 100
+            and all(matches(pattern, x) for x in values)
+            and len({x.lower() for x in values}) == len(values))
+
+
+def period(spec, now):
+    now = now.astimezone(UTC)
+    if "days" in spec:
+        anchor = timestamp(spec["anchor"]).astimezone(UTC)
+        length = dt.timedelta(days=spec["days"])
+        start = anchor + ((now - anchor) // length) * length
+        return start, start + length
+    day = spec.get("day", 1)
+    start = now.replace(day=day, hour=0, minute=0, second=0, microsecond=0)
+    if now < start:
+        start = (start - dt.timedelta(days=day)).replace(day=day)
+    return start, start + dt.timedelta(days=calendar.monthrange(start.year, start.month)[1])
+
+
+def decode(text):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs))
+        return result
+    def invalid(_):
+        raise ValueError("nonfinite JSON number")
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
+
+
+def load(path, max_bytes=8 * 1024 * 1024):
+    with Path(path).open("rb") as f:
+        data = f.read(max_bytes + 1)
+    require(len(data) <= max_bytes)
+    return decode(data)
+
+
+def validate(c):
+    fields(c, "version accounts providers routes retention_days notification_seconds warning_fraction summary_days")
+    require(type(c['version']) is int and c['version'] == 2)
+    accounts, providers, routes = c['accounts'], c['providers'], c['routes']
+    for mapping in (accounts, providers):
+        require(isinstance(mapping, dict) and 0 < len(mapping) <= 100)
+        strings(list(mapping), IDENT)
+    require(isinstance(routes, list) and 0 < len(routes) <= 100)
+    identities = set()
+    for a in accounts.values():
+        fields(a, "source owner identity period max_age free_minutes free_usd paid_usd reserve_minutes reserve_usd sku_classes path manual token_env organizations pending_path")
+        source = a['source']
+        require(source in ('github-org', 'github-enterprise', 'snapshot', 'manual'))
+        identity = a['owner'] if source.startswith('github-') else a['identity']
+        require(matches(ORG if source.startswith('github-') else IDENT, identity))
+        key = (source if source.startswith('github-') else 'external', identity.lower())
+        require(key not in identities)
+        identities.add(key)
+        spec = a.get('period', {})
+        fields(spec, 'day days anchor')
+        if 'days' in spec:
+            require(spec.keys() == {'days', 'anchor'})
+            integer(spec['days'], 1, 366)
+            timestamp(spec['anchor'])
+        else:
+            integer(spec.get('day', 1), 1, 28)
+            require('anchor' not in spec)
+        integer(a.get('max_age', 900), 1, 86400 * 31)
+        for key in ('free_minutes', 'free_usd', 'paid_usd', 'reserve_minutes', 'reserve_usd'):
+            if key in a:
+                quantity(a[key])
+        require(not ('free_minutes' in a and 'free_usd' in a))
+        if source.startswith('github-'):
+            require(spec.get('day', 1) == 1 and 'days' not in spec and 'free_minutes' not in a)
+            require('reserve_usd' in a and quantity(a['reserve_usd']) > 0)
+            require(isinstance(a['sku_classes'], dict) and a['sku_classes'])
+            require(all(isinstance(k, str) and k and v in ('included', 'paid')
+                        for k, v in a['sku_classes'].items()))
+            require(matches(VAR, a.get('token_env', 'ROUTER_BILLING_TOKEN')))
+            require(isinstance(a['pending_path'], str) and bool(a['pending_path']))
+            if source == 'github-enterprise':
+                strings(a['organizations'], ORG)
+        elif source == 'snapshot':
+            require(isinstance(a['path'], str) and bool(a['path']))
+        else:
+            require(isinstance(a['manual'], dict))
+    for p in providers.values():
+        fields(p, 'account kind architecture os labels workloads rate quantum minimum duration multiplier free_eligible sku rounding trusted privileged allow_untrusted group group_id min_idle max_utilization max_queue')
+        require(p['account'] in accounts and p['kind'] in ('hosted', 'persistent', 'ephemeral'))
+        require(p['architecture'] in ('amd64', 'arm64') and p['os'] in ('linux', 'windows', 'macos'))
+        strings(p['labels'], LABEL)
+        strings(p['workloads'], IDENT)
+        quantity(p['rate'])
+        require(0 < quantity(p.get('duration', 60)) <= 86400)
+        require(quantity(p.get('multiplier', 1)) > 0)
+        integer(p.get('quantum', 60), 1, 3600)
+        require(p.get('rounding', 'up') in ('up', 'nearest'))
+        integer(p.get('minimum', 0), 0, 86400)
+        if accounts[p['account']]['source'].startswith('github-'):
+            require('free_eligible' not in p)
+            if p['kind'] == 'hosted':
+                require(p['sku'] in accounts[p['account']]['sku_classes'] and quantity(p['rate']) > 0)
+            else:
+                require(quantity(p['rate']) == 0)
+        require('group' not in p or p['kind'] == 'persistent')
+        for flag in ('free_eligible', 'trusted', 'privileged', 'allow_untrusted'):
+            if flag in p:
+                require(type(p[flag]) is bool)
+        require(not (p.get('privileged') and p.get('allow_untrusted')))
+        if p['kind'] == 'persistent':
+            require(matches(LABEL, p['group']) and not p.get('allow_untrusted'))
+            require({'self-hosted', p['os'], 'x64' if p['architecture'] == 'amd64' else 'arm64'}
+                    <= {label.lower() for label in p['labels']})
+            integer(p['group_id'], 1, 2**63 - 1)
+            integer(p.get('min_idle', 1), 1, 10000)
+            fraction(p.get('max_utilization', '0.8'))
+        if 'max_queue' in p:
+            integer(p['max_queue'], 0, 100000)
+    keys = set()
+    for r in routes:
+        fields(r, 'org variable repositories architecture os workload providers strategy audience demand_jobs cooldown hysteresis exhaustion initial_value baseline override')
+        require(matches(ORG, r['org']) and matches(VAR, r['variable']) and not r['variable'].startswith('GITHUB_'))
+        key = (r['org'].lower(), r['variable'])
+        require(key not in keys)
+        keys.add(key)
+        strings(r['repositories'], REPO)
+        require(all(x.split('/')[0].lower() == key[0] for x in r['repositories']))
+        require(r['architecture'] in ('amd64', 'arm64') and r.get('os', 'linux') in ('linux', 'windows', 'macos'))
+        require(matches(IDENT, r['workload']))
+        strings(r['providers'], IDENT)
+        require(all(p in providers for p in r['providers']))
+        for name in r['providers']:
+            a = accounts[providers[name]['account']]
+            if a['source'] == 'github-org':
+                require(a['owner'].lower() == key[0])
+            if a['source'] == 'github-enterprise':
+                require(key[0] in {org.lower() for org in a['organizations']})
+                require(not any(x['source'] == 'github-org' and x['owner'].lower() == key[0] for x in accounts.values()))
+        require(r.get('override') is None or r['override'] in r['providers'])
+        require(r.get('baseline') is None or r['baseline'] in r['providers'])
+        require(r.get('audience', 'untrusted') in ('untrusted', 'trusted', 'privileged'))
+        require(r.get('strategy', 'quota-first') in ('priority', 'quota-first', 'lowest-cost'))
+        require(r.get('exhaustion', 'block') in ('block', 'hold'))
+        integer(r.get('demand_jobs', 1), 1, 100000)
+        integer(r.get('cooldown', 900), 0, 86400 * 7)
+        fraction(r.get('hysteresis', '0.1'))
+        if 'initial_value' in r:
+            require(isinstance(r['initial_value'], str) and len(r['initial_value']) <= 4096)
+    integer(c.get('retention_days', 60), 1, 730)
+    integer(c.get('notification_seconds', 3600), 60, 86400 * 7)
+    fraction(c.get('warning_fraction', '0.8'))
+    require(c.get('summary_days', 0) in (0, 1, 7))
+    return c
+
+
+def validate_environment(config, apply):
+    readers = {os.getenv('ROUTER_READ_TOKEN')}
+    for a in config['accounts'].values():
+        if a['source'].startswith('github-'):
+            token = os.getenv(a.get('token_env', 'ROUTER_BILLING_TOKEN'))
+            require(bool(token))
+            readers.add(token)
+    if any(p['kind'] == 'persistent' for p in config['providers'].values()):
+        require(bool(os.getenv('ROUTER_READ_TOKEN')))
+    if apply:
+        writer = os.getenv('ROUTER_WRITE_TOKEN')
+        require(bool(writer) and writer not in readers)
+        require(all('initial_value' in r for r in config['routes']))
+        for a in config['accounts'].values():
+            if a['source'] == 'snapshot':
+                require(Path(a['path']).is_file())
+            if a['source'].startswith('github-'):
+                require(Path(a['pending_path']).is_file())

@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "retention_days": 14,
+  "accounts": {
+    "offline": {
+      "source": "manual",
+      "identity": "offline-demo",
+      "free_minutes": 60,
+      "reserve_minutes": 5,
+      "max_age": 86400,
+      "manual": {
+        "observed_at": "2026-12-08T10:00:00+00:00",
+        "period_start": "2026-12-01T00:00:00+00:00",
+        "period_end": "2027-01-01T00:00:00+00:00",
+        "identity": "offline-demo",
+        "source": "manual",
+        "available": true,
+        "used_minutes": 10,
+        "pending_minutes": 2,
+        "paid_usd": 0,
+        "pending_usd": 0,
+        "pending_paid_usd": 0
+      }
+    }
+  },
+  "providers": {
+    "demo": {
+      "account": "offline",
+      "kind": "hosted",
+      "architecture": "amd64",
+      "os": "linux",
+      "labels": ["demo-runner"],
+      "workloads": ["light"],
+      "rate": "0.001",
+      "duration": 60,
+      "free_eligible": true,
+      "allow_untrusted": true
+    }
+  },
+  "routes": [
+    {
+      "org": "example-org",
+      "variable": "CI_RUNNER_LIGHT",
+      "repositories": ["example-org/app"],
+      "architecture": "amd64",
+      "workload": "light",
+      "providers": ["demo"],
+      "initial_value": "[\"demo-runner\"]"
+    }
+  ]
+}

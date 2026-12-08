@@ -1,0 +1,13 @@
+{
+  "observed_at": "2026-12-08T10:00:00+00:00",
+  "period_start": "2026-12-01T00:00:00+00:00",
+  "period_end": "2027-01-01T00:00:00+00:00",
+  "identity": "example-org",
+  "source": "estimated",
+  "available": true,
+  "used_minutes": 0,
+  "pending_minutes": 0,
+  "paid_usd": 0,
+  "pending_usd": 0,
+  "pending_paid_usd": 0
+}

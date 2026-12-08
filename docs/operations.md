@@ -1,0 +1,213 @@
+# Operations guide
+
+## Runtime contract
+
+- One process for one service instance.
+- One local SQLite database and an exclusive process lock beside it.
+- No inbound port, domain, Redis, or PostgreSQL.
+- Immediate first poll, then `ROUTER_INTERVAL` (default 300s, minimum 10s).
+- SIGTERM/SIGINT stops the loop; in-flight HTTP waits are bounded by an 8s socket timeout.
+- A poll that raises unexpectedly is logged and the service continues; health goes stale if failures repeat.
+- Exit codes for `once`: `0` healthy, `1` publication/configuration/API failure, `2` no eligible runner.
+
+The container command must be `serve`. Do not use `once` with `restart: unless-stopped`: a degraded cycle exits 2 and would restart-loop.
+
+## Environment
+
+| Variable | Default | Required | Purpose |
+| --- | --- | --- | --- |
+| `ROUTER_CONFIG` | `/etc/router/config.json` in the image (`config.json` locally) | yes | Config path. |
+| `ROUTER_DB` | `/data/router.sqlite3` in the image | yes | SQLite path; its directory must be writable by UID 10001. |
+| `ROUTER_INTERVAL` | `300` | no | Seconds between polls. |
+| `ROUTER_APPLY` | `0` | no | `1` enables publishing. `--apply` also enables it for a CLI run. |
+| `ROUTER_READ_TOKEN` | empty | for persistent runners and shadow checks | Organization runner/group/repo read token. |
+| `ROUTER_BILLING_TOKEN` | empty | for GitHub accounts | Classic PAT for billing usage, unless the account sets `token_env`. |
+| `ROUTER_WRITE_TOKEN` | empty | in apply mode | Organization variables write token; must differ from readers. |
+| `ROUTER_DISCORD_WEBHOOK` | empty | no | Discord webhook URL. Used in dry-run and apply; validated at startup. |
+| `ROUTER_METRICS` | empty | no | Trusted metrics JSON path. |
+
+Secrets belong in Coolify's secret store, Docker secrets, or the host environment. Never commit `.env`.
+
+## Docker Compose
+
+```sh
+cp .env.example .env
+mkdir -p config
+cp examples/service.json config/config.json
+# create the snapshot/overlay files referenced by config.json
+$EDITOR config/config.json
+docker compose config
+docker compose up -d --build
+docker compose ps
+docker compose logs --no-color --tail=100
+```
+
+The Compose file uses:
+
+- `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`;
+- a named volume at `/data`;
+- a read-only config directory at `/etc/router`;
+- `restart: unless-stopped`, `init: true`, `stop_grace_period: 30s`;
+- `HEALTHCHECK` from the image;
+- bounded json-file logs (5 MB × 2).
+
+The build needs no network at runtime and no package manager inside the image. There is no published port.
+
+### Multi-architecture
+
+The Dockerfile uses a multi-arch Python slim base and contains no architecture-specific binaries. Build/publish:
+
+```sh
+docker buildx build --platform linux/amd64 -t registry.example/router:amd64 --load .
+docker buildx build --platform linux/arm64 -t registry.example/router:arm64 --load .
+docker buildx build --platform linux/amd64,linux/arm64 -t registry.example/router:latest --push .
+```
+
+ARM builds need an ARM builder or QEMU binfmt. On an x86 host without binfmt, an ARM `docker run` fails with `exec format error`; the build itself can still be validated by a buildx builder with QEMU. Do not claim ARM runtime validation unless it actually ran.
+
+### Coolify
+
+1. New resource → Docker Compose → repository/branch.
+2. Compose path `compose.yaml`; no exposed ports.
+3. Persistent storage: `/data`.
+4. File mount: `/etc/router` read-only, containing `config.json` and snapshot files.
+5. Environment: set secrets as described above. Keep `ROUTER_APPLY=0` initially.
+6. Deploy and watch the first cycle. Health should become healthy after the first poll; the Dockerfile allows 60s start period.
+7. After dry-run review, set `ROUTER_APPLY=1` and redeploy.
+8. Use Coolify's logs view or `docker exec <container> python -m router.service health` for diagnostics.
+
+Coolify may recreate containers on deploy. SQLite recovery and publication intent make this safe: the next process acquires the lock and reconciles the last verified selector before writing.
+
+## Startup and health
+
+Startup performs, in order:
+
+1. environment/config size and schema validation;
+2. interval validation;
+3. secret presence checks (billing for GitHub accounts, read token for persistent runners, distinct writer in apply mode);
+4. Discord webhook URL validation;
+5. SQLite migration and process lock acquisition;
+6. immediate first poll.
+
+Health is based on the last completed poll and status:
+
+- healthy: `ok` or `degraded`, last completion within `max(180, 3 × interval)` seconds;
+- unhealthy: missing/stale completion, `poll-failed`, or unreadable DB.
+
+`degraded` means no eligible provider on at least one route, but the publish path itself is working. It is healthy by design: a fail-closed route is an expected outcome. Alert on `degraded` if you want notification, but do not restart-loop the container for it.
+
+## First-run dry-run checklist
+
+- Validate config locally.
+- Confirm every route's variable exists with `selected` visibility and exact repository scope.
+- Confirm no repository variable shadows it.
+- Confirm `initial_value` equals the current value (apply mode requires it).
+- Confirm consumer guard (or accepted queueing) is deployed.
+- Run at least one cycle in dry-run and inspect `decision` events: provider, rejected reasons, estimated cost, mode.
+- Confirm account observations are fresh and the intended source class (`measured`/`estimated`/`manual`).
+- Confirm billing SKU classifications cover every Actions minute SKU you use.
+- Keep release/deploy workflows on trusted static labels.
+
+Enable apply only after that review.
+
+## Publishing recovery runbook
+
+Normal apply cycle:
+
+1. Preflight every route: repo-variable shadow checks, variable read, scope read, structural selector parsing.
+2. Reserve the currently live selector's forecast against its account.
+3. Decide; add cooldown/hysteresis.
+4. If changing, verify the live value is still the one seen in preflight, commit intent, PATCH, verify value and scope.
+5. Record active selector and switch event.
+
+If preflight fails for a route (API error, scope mismatch, unknown value, shadow), that route is **not** published and its accounts are marked uncertain for the cycle. Do not manually "fix" it by rewriting a variable without checking the current value.
+
+If the process dies after PATCH but before recording active:
+
+- `intent.before`/`intent.after` remains;
+- next preflight accepts the current value only if it is the known pending `after` (or the last verified active value);
+- anything else is treated as a conflicting writer and requires operator reconciliation.
+
+If a conflicting writer is suspected:
+
+1. Set `ROUTER_APPLY=0` (or stop the container).
+2. Read the organization variable and its selected repositories.
+3. Decide the desired value.
+4. Update `initial_value`/active expectations only after confirming no other automation owns the variable.
+5. Restart in dry-run, then apply.
+
+## Backup and restore
+
+Online backup (SQLite backup API):
+
+```sh
+docker compose exec router python - <<'PY'
+import sqlite3
+src = sqlite3.connect('/data/router.sqlite3')
+dst = sqlite3.connect('/data/backup.sqlite3')
+src.backup(dst)
+dst.close()
+PY
+docker compose cp router:/data/backup.sqlite3 ./router-backup.sqlite3
+```
+
+Stopped-volume copy is also valid:
+
+```sh
+docker compose stop router
+docker run --rm -v router_router-data:/data -v "$PWD":/backup alpine \
+  cp /data/router.sqlite3 /backup/router-backup.sqlite3
+docker compose start router
+```
+
+Restore:
+
+1. stop the service;
+2. restore `router.sqlite3` (and no stale `-wal`/`-shm` unless they belong to the backup);
+3. ensure ownership `10001:10001` and mode `0600`;
+4. start, watch the first poll, confirm the active selectors match reality.
+
+A copy of only the main DB while WAL is live can lose recent transactions. Use the backup API or stop first.
+
+## Upgrade
+
+1. Back up.
+2. Pull/build the new image.
+3. Start once in dry-run if the schema/config changed; inspect logs.
+4. Start the new service. Migrations are additive; a newer schema than the binary refuses to start.
+5. Verify active selectors and route decisions.
+
+Downgrades are not supported across schema versions; restore a matching backup.
+
+## Resource limits
+
+Suggested container limits for a few dozen routes: 128–256 MB memory, 0.25–0.5 CPU, 256 MB–1 GB volume. Each poll is serial, uses bounded responses, and writes a handful of rows per route. Retention keeps state bounded. If you manage hundreds of routes, raise the interval before raising resources; API rate limits are the practical constraint.
+
+## Rate limits and API outages
+
+- GET retries: 3 attempts, exponential backoff 1s/2s.
+- HTTP 429 and primary rate-limit 403 honor `Retry-After` and `X-RateLimit-Reset`; backoff is tracked per credential for primary limits, so a read-token limit does not block writes.
+- Other 4xx fail immediately; 5xx retry.
+- Missing/stale data makes providers ineligible; no provider means `router-blocked` (default) or hold.
+- A failed publish leaves the previous selector and records failure; later routes continue only with conservative accounting for known live selectors.
+
+## Discord operations
+
+- Webhook is only accepted from `discord.com/api/webhooks/...`.
+- Notifications are deduplicated per key/status; `notification_seconds` sets the repeat interval.
+- Test by temporarily setting an account budget to a tiny value in a staging org, or by pointing at a private test webhook. Never send production tokens.
+- Messages intentionally omit values, costs, headers, and URLs.
+
+## Log fields
+
+Common fields: `at`, `event`, `route`, `account`, `status`, `provider`, `rejected`, `estimated_usd_per_job`, `estimated_savings`, `mode`, `error`.
+
+Useful queries in Better Stack/Coolify:
+
+- `event:decision` — each route decision.
+- `event:publish_failed` or `status:publish-failed` — publication incidents.
+- `event:account_status` — budget/store transitions.
+- `event:poll_failed` — unexpected cycle errors.
+- `event:notification_failed` — Discord transport failures.
+
+Never enable body/header logging at a proxy in front of this service; there is no inbound traffic anyway.
